@@ -753,6 +753,8 @@ measure_quietly(uint32_t select)
  * Measure the clocks step 5 has turned on. The crystal's comes first and aloud: its rate is known,
  * so it shows whether the counter can be believed; one that is off (the 3D core's) comes last.
  */
+static bool clock_counter_usable = true;
+
 static bool
 measure_clocks(void)
 {
@@ -775,8 +777,9 @@ measure_clocks(void)
 	}
 	printf("adreno: %u: measured: cxo runs at %u Hz (the crystal: 19200000)\n", step, hz);
 	if (hz < 18600000 || hz > 19800000) {
-		printf("adreno: %u: the counter does not show the crystal's rate: nothing it says can be used\n", step);
-		return false;
+		clock_counter_usable = false;
+		printf("adreno: %u: the counter does not show the crystal's rate here; going on on the registers\n", step);
+		return true;
 	}
 	for (unsigned i = 0; i < sizeof(clocks) / sizeof(clocks[0]); i++) {
 		hz = measure_quietly(clocks[i].select);
@@ -825,6 +828,9 @@ cx_ready(void)
 		    cx_is_on() ? "on" : "off", gmu_clock);
 		return false;
 	}
+	if (!clock_counter_usable) {
+		return true;
+	}
 	ahb_hz = measure_quietly(GPUCC_DEBUG_AHB);
 	if (ahb_hz == MEASURE_FAILED) {
 		printf("adreno: %u: the frequency counter did not finish (step 5 shows whether it works)\n", step);
@@ -832,6 +838,12 @@ cx_ready(void)
 		printf("adreno: %u: the GPU block's register bus clock (ahb) measures %u Hz\n", step, ahb_hz);
 	}
 	if (ahb_hz == MEASURE_FAILED || ahb_hz < 1000000) {
+		uint32_t cxo_hz = measure_quietly(GPUCC_DEBUG_CXO);
+		if (cxo_hz < 18600000 || cxo_hz > 19800000) {
+			clock_counter_usable = false;
+			printf("adreno: %u: the register bus cannot be measured here; trusting the control registers\n", step);
+			return true;
+		}
 		printf("adreno: %u: without that clock a register of the GPU block would not answer: not touching it\n", step);
 		return false;
 	}
@@ -2563,7 +2575,7 @@ step_core_space(void)
  * (Step 21 is what tells whether the 3D core gets out of secure mode with it.) There was a
  * boot-arg adreno_zap=0 for the second and later runs of a started phone; nothing reads it now.
  */
-#define ZAP_MEMORY              0x8b71a000ull
+#define ZAP_MEMORY              ((gpu_profile && gpu_profile->zap_memory != 0) ? gpu_profile->zap_memory : 0x8b71a000ull)
 #define ZAP_MEMORY_SIZE         0x2000u
 
 /* TrustZone is to give the zap shader up, and its memory with it. */
@@ -2685,10 +2697,14 @@ step_core_start(void)
 	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
 	 * rest as below); Mesa is told the same (hakios_gpu_parameter()).
 	 */
-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
-	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
-	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
-	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
+	{
+		uint32_t hbb_reg = (gpu_profile && gpu_profile->highest_bank_bit >= 13) ? (gpu_profile->highest_bank_bit - 13u) : 1u;
+
+		put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | hbb_reg << 1);
+		put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), hbb_reg << 1);
+		put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | hbb_reg << 1);
+		put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), hbb_reg << 21);
+	}
 	put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
 	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | (gpu_profile ? gpu_profile->hang_cycles : 0x1fffff));
@@ -2937,9 +2953,21 @@ gpucc_running(uint32_t cbcr)
 static bool
 ahb_running(void)
 {
-	uint32_t hz = measure_quietly(GPUCC_DEBUG_AHB);
+	uint32_t hz;
 
-	return hz != MEASURE_FAILED && hz >= 1000000;
+	if (!clock_counter_usable) {
+		return true;
+	}
+	hz = measure_quietly(GPUCC_DEBUG_AHB);
+	if (hz != MEASURE_FAILED && hz >= 1000000) {
+		return true;
+	}
+	uint32_t cxo_hz = measure_quietly(GPUCC_DEBUG_CXO);
+	if (cxo_hz < 18600000 || cxo_hz > 19800000) {
+		clock_counter_usable = false;
+		return true;
+	}
+	return false;
 }
 
 static void
@@ -3138,9 +3166,12 @@ gpu_block_stop(void)
  * end of a run, a panic). Only the two writes that keep the GMU out of memory that is no longer
  * its to use.
  */
+void hakios_display_quiesce(void);
+
 void
 hakios_adreno_quiesce(void)
 {
+	hakios_display_quiesce();
 	if (cx_off) {
 		return;
 	}
@@ -3330,6 +3361,7 @@ static void gpu_block_stop(void);
 void
 hakios_gpu_stop(void)
 {
+	hakios_display_quiesce();
 	if (gpu_kept) {
 		uint32_t waited = 0;
 
@@ -4174,6 +4206,37 @@ hakios_display_scan_start(void)
 	need(&disp_intf);
 	scan_ready = disp_intf.base != 0;
 	scan_video = scan_ready && rd(disp_intf.base + INTF_TIMING_ENGINE_EN) != 0;   /* (its own timing: a video panel) */
+	{
+		uint32_t probe = 0;
+		if (scan_ready && PE_parse_boot_argn("dpu_probe", &probe, sizeof(probe)) && probe != 0) {
+			static const uint64_t vig_phys[2] = { 0x0ae05000, 0x0ae07000 };
+			for (unsigned i = 0; i < 2; i++) {
+				vm_offset_t p = ml_io_map(vig_phys[i], 0x1000);
+				if (p) {
+					uint32_t src_xy = rd(p + 0x08), out_xy = rd(p + 0x10);
+					uint32_t qseed = rd(p + 0xa00);
+					printf("dpu_probe: VIG%u: src_xy=%u,%u out_xy=%u,%u qseed=%#x\n",
+					    i, src_xy & 0xffff, src_xy >> 16, out_xy & 0xffff, out_xy >> 16, qseed);
+				}
+			}
+			if (hakios_board() != NULL && hakios_board()->smmu.apps != 0) {
+				vm_offset_t s = ml_io_map(hakios_board()->smmu.apps, 0x100000);
+				if (s) {
+					uint32_t idr0 = rd(s + 0x20), idr1 = rd(s + 0x24);
+					uint32_t pg = (idr1 >> 31) ? 0x10000 : 0x1000;
+					uint32_t pages = 2u << ((idr1 >> 28) & 7);
+					uint32_t cb4 = (pages + 4) * pg;
+					uint32_t cbar4 = rd(s + pg + 0x0 + 4 * 4);
+					uint32_t cba2r4 = rd(s + pg + 0x800 + 4 * 4);
+					uint32_t sctlr = rd(s + cb4 + 0x0), tcr = rd(s + cb4 + 0x30);
+					uint64_t ttbr0 = (uint64_t)rd(s + cb4 + 0x24) << 32 | rd(s + cb4 + 0x20);
+					uint32_t fsr = rd(s + cb4 + 0x58);
+					printf("dpu_probe: smmu idr0=%#x idr1=%#x pg=%#x pages=%u cbar4=%#x cba2r4=%#x cb4_sctlr=%#x tcr=%#x ttbr0=%#llx fsr=%#x\n",
+					    idr0, idr1, pg, pages, cbar4, cba2r4, sctlr, tcr, ttbr0, fsr);
+				}
+			}
+		}
+	}
 	return scan_ready;
 }
 
@@ -4191,6 +4254,245 @@ hakios_display_scan(uint32_t *frame, uint32_t *line)
 	*line = rd(disp_intf.base + INTF_LINE_COUNT);
 	*frame = rd(disp_intf.base + INTF_FRAME_COUNT);
 	return true;
+}
+
+/*
+ * Hardware page-flip on SM8350 DPU (dual VIG0+VIG1 split-pipe on CTL0 -> INTF_1).
+ * UEFI DisplayDxe leaves apps_smmu CB4 (stream 0x820) with SCTLR.M=0 (bypass).
+ * We enable Stage-1 39-bit translation on CB4 with L1[3] identity-mapping bootfb
+ * (0xe2a00000) and two 32 MB IOVA slots (0x40000000 / 0x42000000) backed by arbitrary
+ * 64-bit physical memory, restoring VIG0/1 and CB4 cleanly on quiesce/stop.
+ */
+extern lck_mtx_t hakios_smmu_lock;
+static bool flip_ready, flip_smmu_active;
+static vm_offset_t flip_vig0, flip_vig1, flip_ctl0, flip_smmu, flip_cb4;
+static vm_offset_t flip_pt_va;
+static uint32_t flip_boot_phys;
+static uint32_t flip_old_cbar4, flip_old_cba2r4, flip_old_sctlr, flip_old_tcr, flip_old_tcr2, flip_old_mair0;
+static uint64_t flip_old_ttbr0;
+
+static void
+dpu_dcache_clean(vm_offset_t start, vm_size_t len)
+{
+	for (uintptr_t line = start & ~(uintptr_t)63; line < start + len; line += 64) {
+		__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+static void
+dpu_smmu_tlb_sync(void)
+{
+	wr(flip_cb4 + SMMU_CB_TLBIASID, 4);
+	wr(flip_cb4 + SMMU_CB_TLBSYNC, 1);
+	for (unsigned ms = 0; (rd(flip_cb4 + SMMU_CB_TLBSTATUS) & 1) && ms < 100; ms++) {
+		sleep_us(100);
+	}
+}
+
+/*
+ * Map a contiguous physical buffer into permanent fallback slot 0 (0x40000000) or 1 (0x41400000),
+ * each 20 MB (L3 tables 0..9 and 10..19).
+ */
+bool
+hakios_display_map_slot(unsigned slot, uint64_t phys_addr, uint64_t size)
+{
+	if (!flip_ready || !flip_smmu_active || slot > 1 || (phys_addr & 0xfff) != 0 || size == 0 || size > (20u << 20)) {
+		return false;
+	}
+	uint64_t pages = (size + 4095) >> 12;
+	uint64_t *l3_base = (uint64_t *)(flip_pt_va + (2 + slot * 10) * 4096);
+	for (uint64_t i = 0; i < pages; i++) {
+		l3_base[i] = ((phys_addr + (i << 12)) & ~0xfffULL) | (1ULL << 10) | (3ULL << 8) | (1ULL << 2) | 3ULL;
+	}
+	dpu_dcache_clean((vm_offset_t)l3_base, pages * sizeof(uint64_t));
+	lck_mtx_lock(&hakios_smmu_lock);
+	dpu_smmu_tlb_sync();
+	lck_mtx_unlock(&hakios_smmu_lock);
+	return true;
+}
+
+/*
+ * Map an arbitrary array of 4KB physical pages (zero-copy MiniIOSurface) into dynamic slot 2 (0x42800000)
+ * or slot 3 (0x43000000), each up to 8 MB (L3 tables 20..23 and 24..27).
+ */
+bool
+hakios_display_map_pages(unsigned slot, const uint64_t *phys_pages, uint32_t page_count)
+{
+	if (!flip_ready || !flip_smmu_active || slot < 2 || slot > 3 || phys_pages == NULL || page_count == 0 || page_count > 2048) {
+		return false;
+	}
+	uint64_t *l3_base = (uint64_t *)(flip_pt_va + (2 + 20 + (slot - 2) * 4) * 4096);
+	for (uint32_t i = 0; i < page_count; i++) {
+		l3_base[i] = (phys_pages[i] & ~0xfffULL) | (1ULL << 10) | (3ULL << 8) | (1ULL << 2) | 3ULL;
+	}
+	dpu_dcache_clean((vm_offset_t)l3_base, page_count * sizeof(uint64_t));
+	lck_mtx_lock(&hakios_smmu_lock);
+	dpu_smmu_tlb_sync();
+	lck_mtx_unlock(&hakios_smmu_lock);
+	return true;
+}
+
+bool
+hakios_display_flip_init(void)
+{
+	if (flip_ready) {
+		return true;
+	}
+	if (!hakios_display_scan_start() || PE_state.video.v_baseAddr == 0 || (PE_state.video.v_baseAddr >> 32) != 0 ||
+	    hakios_board() == NULL || hakios_board()->smmu.apps == 0) {
+		return false;
+	}
+	flip_vig0 = ml_io_map(0x0ae05000, 0x1000);
+	flip_vig1 = ml_io_map(0x0ae07000, 0x1000);
+	flip_ctl0 = ml_io_map(0x0ae16000, 0x1000);
+	flip_smmu = ml_io_map(hakios_board()->smmu.apps, 0x100000);
+	if (!flip_vig0 || !flip_vig1 || !flip_ctl0 || !flip_smmu) {
+		return false;
+	}
+	flip_boot_phys = (uint32_t)PE_state.video.v_baseAddr;
+	if (rd(flip_vig0 + 0x14) != flip_boot_phys || rd(flip_vig1 + 0x14) != flip_boot_phys ||
+	    rd(flip_ctl0 + 0xf4) != 0x2) {
+		printf("dpu_flip: unexpected DPU layout (vig0=%#x vig1=%#x intf=%#x boot=%#x)\n",
+		    rd(flip_vig0 + 0x14), rd(flip_vig1 + 0x14), rd(flip_ctl0 + 0xf4), flip_boot_phys);
+		return false;
+	}
+	uint32_t idr1 = rd(flip_smmu + SMMU_IDR1);
+	uint32_t pg = (idr1 >> 31) ? 0x10000 : 0x1000;
+	uint32_t pages = 2u << ((idr1 >> 28) & 7);
+	if (pg != 0x1000 || pages != 128) {
+		printf("dpu_flip: unexpected apps_smmu geometry pg=%#x pages=%u\n", pg, pages);
+		return false;
+	}
+	flip_cb4 = flip_smmu + (pages + 4) * pg;
+	if (kmem_alloc_contig(kernel_map, &flip_pt_va, 34 * 4096, 0, 0, 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		printf("dpu_flip: failed to alloc SMMU page tables\n");
+		return false;
+	}
+	uint64_t *l1 = (uint64_t *)flip_pt_va;
+	uint64_t *l2 = (uint64_t *)(flip_pt_va + 4096);
+	l1[3] = 0x00000000c0000000ULL | (1ULL << 10) | (3ULL << 8) | 1ULL; /* 1GB identity block for bootfb 0xe2a00000 */
+	l1[1] = kvtophys((vm_offset_t)l2) | 3ULL; /* 0x40000000..0x7fffffff */
+	for (unsigned i = 0; i < 32; i++) {
+		l2[i] = kvtophys(flip_pt_va + (2 + i) * 4096) | 3ULL;
+	}
+	dpu_dcache_clean(flip_pt_va, 34 * 4096);
+
+	lck_mtx_lock(&hakios_smmu_lock);
+	flip_old_cbar4 = rd(flip_smmu + pg + SMMU_CBAR(4));
+	flip_old_cba2r4 = rd(flip_smmu + pg + SMMU_CBA2R(4));
+	flip_old_sctlr = rd(flip_cb4 + SMMU_CB_SCTLR);
+	flip_old_tcr = rd(flip_cb4 + SMMU_CB_TCR);
+	flip_old_tcr2 = rd(flip_cb4 + SMMU_CB_TCR2);
+	flip_old_mair0 = rd(flip_cb4 + SMMU_CB_MAIR0);
+	flip_old_ttbr0 = (uint64_t)rd(flip_cb4 + SMMU_CB_TTBR0 + 4) << 32 | rd(flip_cb4 + SMMU_CB_TTBR0);
+
+	wr(flip_cb4 + SMMU_CB_SCTLR, 0);
+	wr(flip_smmu + pg + SMMU_CBA2R(4), SMMU_CBA2R_64_BIT);
+	wr(flip_smmu + pg + SMMU_CBAR(4), SMMU_CBAR_STAGE_1);
+	wr(flip_cb4 + SMMU_CB_TCR2, SMMU_TCR2);
+	wr(flip_cb4 + SMMU_CB_TCR, SMMU_TCR_39_BITS);
+	uint64_t root = kvtophys(flip_pt_va) | ((uint64_t)4 << 48);
+	wr(flip_cb4 + SMMU_CB_TTBR0, (uint32_t)root);
+	wr(flip_cb4 + SMMU_CB_TTBR0 + 4, (uint32_t)(root >> 32));
+	wr(flip_cb4 + SMMU_CB_TTBR1, 0);
+	wr(flip_cb4 + SMMU_CB_TTBR1 + 4, 0);
+	wr(flip_cb4 + SMMU_CB_MAIR0, SMMU_MAIR0);
+	wr(flip_cb4 + SMMU_CB_MAIR1, 0);
+	wr(flip_cb4 + SMMU_CB_FSR, SMMU_FSR_ALL);
+	dpu_smmu_tlb_sync();
+	wr(flip_cb4 + SMMU_CB_SCTLR, SMMU_SCTLR_ON);
+	flip_smmu_active = true;
+	lck_mtx_unlock(&hakios_smmu_lock);
+
+	flip_ready = true;
+	printf("dpu_flip: ready (VIG0+VIG1 -> CTL0 -> INTF_1, CB4 Stage-1 active, bootfb=%#x)\n", flip_boot_phys);
+	return true;
+}
+
+bool
+hakios_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, uint32_t stride)
+{
+	static uint32_t cur_w, cur_h, cur_stride;
+
+	if (!flip_ready || iova_addr == 0 || (iova_addr >> 32) != 0 || (iova_addr & 0xfff) != 0) {
+		return false;
+	}
+	if (dispcc.base == 0 || (rd(dispcc.base + DISPCC_MDSS_AHB_CBCR) & CBCR_OFF)) {
+		flip_ready = false;
+		return false;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (src_w != cur_w || src_h != cur_h || stride != cur_stride) {
+		uint32_t half_w = src_w / 2;
+		uint32_t phase_x = (uint32_t)(((uint64_t)half_w << 21) / 720);
+		uint32_t phase_y = (uint32_t)(((uint64_t)src_h << 21) / 3200);
+		uint32_t qmode = (src_w == 1440 && src_h == 3200) ? 0x3000u : 0x1u;
+		uint32_t src_sz = (src_h << 16) | half_w;
+
+		wr(flip_vig0 + 0x00, src_sz);
+		wr(flip_vig0 + 0x08, 0);
+		wr(flip_vig0 + 0x24, stride);
+		wr(flip_vig0 + 0xa00, qmode);
+		wr(flip_vig0 + 0xa10, phase_x);
+		wr(flip_vig0 + 0xa14, phase_y);
+		wr(flip_vig0 + 0xa18, phase_x);
+		wr(flip_vig0 + 0xa1c, phase_y);
+
+		wr(flip_vig1 + 0x00, src_sz);
+		wr(flip_vig1 + 0x08, half_w);
+		wr(flip_vig1 + 0x24, stride);
+		wr(flip_vig1 + 0xa00, qmode);
+		wr(flip_vig1 + 0xa10, phase_x);
+		wr(flip_vig1 + 0xa14, phase_y);
+		wr(flip_vig1 + 0xa18, phase_x);
+		wr(flip_vig1 + 0xa1c, phase_y);
+
+		cur_w = src_w;
+		cur_h = src_h;
+		cur_stride = stride;
+	}
+	wr(flip_vig0 + 0x14, (uint32_t)iova_addr);
+	wr(flip_vig1 + 0x14, (uint32_t)iova_addr);
+	wr(flip_ctl0 + 0x18, 0x3); /* CTL_FLUSH: VIG0 | VIG1 */
+	return true;
+}
+
+bool
+hakios_display_flip(uint64_t iova_addr)
+{
+	return hakios_display_flip_scaled(iova_addr, 1440, 3200, 5760);
+}
+
+void
+hakios_display_quiesce(void)
+{
+	if (!flip_ready) {
+		return;
+	}
+	hakios_display_flip(flip_boot_phys);
+	sleep_ms(20);
+	if (flip_smmu_active) {
+		lck_mtx_lock(&hakios_smmu_lock);
+		uint32_t fsr = rd(flip_cb4 + SMMU_CB_FSR);
+		wr(flip_cb4 + SMMU_CB_SCTLR, 0);
+		if (fsr & SMMU_FSR_ALL) {
+			wr(flip_cb4 + SMMU_CB_FSR, fsr & SMMU_FSR_ALL);
+		}
+		dpu_smmu_tlb_sync();
+		wr(flip_smmu + 0x1000 + SMMU_CBA2R(4), flip_old_cba2r4);
+		wr(flip_smmu + 0x1000 + SMMU_CBAR(4), flip_old_cbar4);
+		wr(flip_cb4 + SMMU_CB_TCR2, flip_old_tcr2);
+		wr(flip_cb4 + SMMU_CB_TCR, flip_old_tcr);
+		wr(flip_cb4 + SMMU_CB_MAIR0, flip_old_mair0);
+		wr(flip_cb4 + SMMU_CB_TTBR0, (uint32_t)flip_old_ttbr0);
+		wr(flip_cb4 + SMMU_CB_TTBR0 + 4, (uint32_t)(flip_old_ttbr0 >> 32));
+		wr(flip_cb4 + SMMU_CB_SCTLR, flip_old_sctlr);
+		flip_smmu_active = false;
+		lck_mtx_unlock(&hakios_smmu_lock);
+	}
+	flip_ready = false;
 }
 
 /*

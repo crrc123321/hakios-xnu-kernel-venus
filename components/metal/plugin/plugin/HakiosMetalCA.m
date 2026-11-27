@@ -596,6 +596,7 @@ _Static_assert(sizeof(struct MTLTargetDeviceArch) == 24 && __builtin_offsetof(st
 - (hakios_metal_texture *)hakiosTexture;
 - (void)hakiosSetIOSurface:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (void)hakiosShadow:(IOSurfaceRef)surface;
+- (void)hakiosShadow:(IOSurfaceRef)surface plane:(NSUInteger)plane;
 - (BOOL)hakiosIsShadow;
 - (BOOL)hakiosIsTurned;
 - (void)hakiosTurnInto:(hakios_metal_cb *)cb;
@@ -2275,6 +2276,9 @@ hm_shown(const char *name)
 	}
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
 		args[0] = 0;
+	}
+	if (strcmp(name, "cameracaptured") == 0 && strstr(args, "cam=0") != NULL) {
+		return false;
 	}
 	if (strstr(args, "metal_all=1") != NULL) {
 		return true;
@@ -4309,11 +4313,12 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 								     (unsigned)[descriptor width], (unsigned)[descriptor height], (unsigned)usage);
 		}
 	}
-	if (texture == NULL && IOSurfaceGetPlaneCount(surface) <= 1 && IOSurfaceGetBytesPerRow(surface) % 64 != 0 &&
+	if (texture == NULL &&
+	    ((IOSurfaceGetPlaneCount(surface) <= 1 && IOSurfaceGetBytesPerRow(surface) % 64 != 0 && plane == 0) ||
+	     (IOSurfaceGetPlaneCount(surface) > 1 && plane < IOSurfaceGetPlaneCount(surface))) &&
 	    ([descriptor usage] == MTLTextureUsageUnknown ||
 	     ([descriptor usage] & ~MTLTextureUsagePixelFormatView & ~MTLTextureUsageShaderRead & ~MTLTextureUsageRenderTarget &
-	      ~MTLTextureUsageShaderWrite) == 0) &&
-	    plane == 0) {
+	      ~MTLTextureUsageShaderWrite) == 0)) {
 		/* rows the GPU cannot take where they lie: a copy of them (-hakiosShadow:), made again when the surface
 		 * changes. Whatever writes the copy -- a kernel, or a pass drawing into it, which backboardd does with the
 		 * App Library's snapshot (4512-byte rows) whatever usage it asked for -- goes back into the surface when its
@@ -4331,9 +4336,10 @@ hm_memoryless_give(hakios_metal_texture *t, unsigned type, unsigned format, unsi
 		}
 		if (copy != NULL) {
 			HM_ONCE("a texture over an IOSurface of rows the GPU cannot take (%zu bytes) is a copy of them, made again when the "
-				"surface changes\n", IOSurfaceGetBytesPerRow(surface));
+				"surface changes\n", IOSurfaceGetPlaneCount(surface) > 1 ? IOSurfaceGetBytesPerRowOfPlane(surface, plane) :
+				IOSurfaceGetBytesPerRow(surface));
 			t = [[HakiosMetalTexture alloc] initWithHakiosDevice:self texture:copy descriptor:descriptor usage:copyUsage];
-			[t hakiosShadow:surface];
+			[t hakiosShadow:surface plane:plane];
 			return t;
 		}
 	}
@@ -4615,6 +4621,10 @@ HM_REFUSES_OUT_LOUD
 	HM_ONCE("a buffer was asked to become aliasable; every buffer here is its own allocation and none aliases another\n");
 }
 
+- (int)responsibleProcess                        { return 0; }
+- (void)setResponsibleProcess:(int)pid           { (void)pid; }
+- (kern_return_t)setOwnerWithIdentity:(mach_port_t)identity { (void)identity; return KERN_SUCCESS; }
+
 /* the kernel holds the pages from allocation to release, so a buffer here is never volatile, whatever was asked */
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state
 {
@@ -4814,6 +4824,7 @@ HM_REFUSES_OUT_LOUD
 - (BOOL)doesAliasAllResources:(const id *)resources count:(NSUInteger)count { (void)resources; (void)count; return NO; }
 - (int)responsibleProcess                        { return 0; }   /* no accounting of GPU memory by process in this kernel */
 - (void)setResponsibleProcess:(int)pid           { (void)pid; }
+- (kern_return_t)setOwnerWithIdentity:(mach_port_t)identity { (void)identity; return KERN_SUCCESS; }
 
 /* --- <MTLTexture>: the shape --- */
 
@@ -4867,6 +4878,20 @@ HM_REFUSES_OUT_LOUD
 
 /* A copy a kernel or a pass may have written: its rows back into the surface, the surface's seed moving as for any
  * write, and the copy then current with it (the next refresh does not read back what was just written). */
+static void
+hm_surface_plane_info(IOSurfaceRef s, NSUInteger plane, void **base, size_t *rowBytes, size_t *height)
+{
+	if (IOSurfaceGetPlaneCount(s) > 1 && plane < IOSurfaceGetPlaneCount(s)) {
+		*base = IOSurfaceGetBaseAddressOfPlane(s, plane);
+		*rowBytes = IOSurfaceGetBytesPerRowOfPlane(s, plane);
+		*height = IOSurfaceGetHeightOfPlane(s, plane);
+	} else {
+		*base = IOSurfaceGetBaseAddress(s);
+		*rowBytes = IOSurfaceGetBytesPerRow(s);
+		*height = IOSurfaceGetHeight(s);
+	}
+}
+
 - (void)hakiosWriteBackShadow
 {
 	if (_parent != nil) {
@@ -4881,19 +4906,26 @@ HM_REFUSES_OUT_LOUD
 	 * when it is encoded -- before the last one's command buffer has written back when the GPU is busy. Writing a
 	 * whole copy back then put its stale rows over what the other pass drew: black bands that moved from frame to
 	 * frame. Against the base, each copy carries only its own drawing, and passes into different parts merge. */
-	const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
-	const double began = hm_now();
-	uint8_t *now = malloc(bytes);
+	void *surfacePtr = NULL;
+	size_t rowBytes = 0, height = 0;
 
-	if (now == NULL || IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
-		free(now);
+	if (IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
 		return;
 	}
-	uint8_t *surface = IOSurfaceGetBaseAddress(_iosurface);
+	hm_surface_plane_info(_iosurface, _iosurfacePlane, &surfacePtr, &rowBytes, &height);
+	const size_t bytes = rowBytes * height;
+	const double began = hm_now();
+	uint8_t *now = surfacePtr != NULL && bytes != 0 ? malloc(bytes) : NULL;
+
+	if (now == NULL) {
+		IOSurfaceUnlock(_iosurface, 0, NULL);
+		return;
+	}
+	uint8_t *surface = surfacePtr;
 
 	memcpy(now, _shadowBase != NULL ? _shadowBase : surface, bytes);
 	(void)hakios_metal_texture_read(_texture, 0, 0, hakios_metal_texture_width(_texture), hakios_metal_texture_height(_texture), now,
-					(uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
+					(uint64_t)rowBytes);
 	if (_shadowBase == NULL) {
 		memcpy(surface, now, bytes);
 	} else {
@@ -4910,12 +4942,17 @@ HM_REFUSES_OUT_LOUD
 	hm_fps_shadow(NO, hm_now() - began);
 }
 
-- (void)hakiosShadow:(IOSurfaceRef)surface
+- (void)hakiosShadow:(IOSurfaceRef)surface plane:(NSUInteger)plane
 {
-	[self hakiosSetIOSurface:surface plane:0];
+	[self hakiosSetIOSurface:surface plane:plane];
 	_shadow = YES;
 	_shadowSeed = IOSurfaceGetSeed(surface) + 1;   /* (not the surface's seed: the first refresh copies) */
 	[self hakiosRefreshShadow];
+}
+
+- (void)hakiosShadow:(IOSurfaceRef)surface
+{
+	[self hakiosShadow:surface plane:0];
 }
 
 /* A '420f' or '420v' surface sampled as Metal's private format 500. Apple's texture unit converts YCbCr to RGB as it
@@ -4941,7 +4978,11 @@ HM_REFUSES_OUT_LOUD
 	[self hakiosShadow:surface];
 }
 
-static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_t)(v + 0.5f); }
+static inline uint8_t
+hm_clamp8_int(int32_t v)
+{
+	return (uint8_t)(v <= 0 ? 0 : v >= 255 ? 255 : v);
+}
 
 - (void)hakiosConvertYCbCr
 {
@@ -4949,44 +4990,75 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	const uint8_t *luma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 0), *chroma = IOSurfaceGetBaseAddressOfPlane(_iosurface, 1);
 	const size_t lumaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 0), chromaRow = IOSurfaceGetBytesPerRowOfPlane(_iosurface, 1);
 	const size_t cw = IOSurfaceGetWidthOfPlane(_iosurface, 1), ch = IOSurfaceGetHeightOfPlane(_iosurface, 1);
-	/* Kr, Kb of the matrix; G from Y = Kr R + Kg G + Kb B */
-	const float kr = _ycbcr == 2 ? 0.2126f : 0.299f, kb = _ycbcr == 2 ? 0.0722f : 0.114f, kg = 1.0f - kr - kb;
-	const float ys = _ycbcrFull ? 1.0f : 255.0f / 219.0f, yo = _ycbcrFull ? 0.0f : 16.0f, cs = _ycbcrFull ? 1.0f : 255.0f / 224.0f;
-	uint8_t *rows = malloc(w * h * 4);
 
-	if (rows == NULL || luma == NULL || chroma == NULL || cw == 0 || ch == 0) {
-		free(rows);
+	if (luma == NULL || chroma == NULL || cw == 0 || ch == 0) {
 		return;
 	}
-	for (size_t j = 0; j < h; j++) {
-		const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j / 2, ch - 1) * chromaRow;
-		uint8_t *out = rows + j * w * 4;
+	if (_shadowBase == NULL) {
+		_shadowBase = malloc(w * h * 4);
+		if (_shadowBase == NULL) {
+			return;
+		}
+	}
+	uint8_t *rows = _shadowBase;
+	const size_t pairEnd = MIN(w / 2, cw) * 2;
 
-		for (size_t i = 0; i < w; i++) {
-			const size_t c = MIN(i / 2, cw - 1) * 2;
+	if (_ycbcrFormat == (MTLPixelFormat)540) {
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint32_t *out = (uint32_t *)(rows + j * w * 4);
 
-			/* RGB8_420_2P (540) is the planes as they are, the chroma at each pixel: R Cr, G Y, B Cb. VideoToolbox's
-			 * converter samples it, takes (G, B, R) as (Y, Cb, Cr) and applies the matrix itself; converted here
-			 * too, the live wallpaper came out in colours it never had. */
-			if (_ycbcrFormat == (MTLPixelFormat)540) {
-				out[4 * i] = cl[c + 1];
-				out[4 * i + 1] = yl[i];
-				out[4 * i + 2] = cl[c];
-				out[4 * i + 3] = 255;
-				continue;
+			for (size_t i = 0; i < pairEnd; i += 2) {
+				const uint32_t cb = cl[i], cr = cl[i + 1];
+				const uint32_t c_base = 0xff000000u | (cb << 16) | cr;
+				out[i] = c_base | ((uint32_t)yl[i] << 8);
+				out[i + 1] = c_base | ((uint32_t)yl[i + 1] << 8);
 			}
-			const float y = (yl[i] - yo) * ys, cb = (cl[c] - 128.0f) * cs, cr = (cl[c + 1] - 128.0f) * cs;
-			const float r = y + 2.0f * (1.0f - kr) * cr, b = y + 2.0f * (1.0f - kb) * cb;
-			const float g = (y - kr * r - kb * b) / kg;
+			for (size_t i = pairEnd; i < w; i++) {
+				const size_t c = (cw - 1) * 2;
+				out[i] = 0xff000000u | ((uint32_t)cl[c] << 16) | ((uint32_t)yl[i] << 8) | cl[c + 1];
+			}
+		}
+	} else {
+		/* Fixed-point Q10 coefficients: BT.709 vs BT.601, full vs video ('420v') range */
+		const int32_t cy = _ycbcrFull ? 1024 : 1192;
+		const int32_t yo = _ycbcrFull ? 0 : 16;
+		const int32_t cr_r = _ycbcr == 2 ? (_ycbcrFull ? 1613 : 1836) : (_ycbcrFull ? 1436 : 1635);
+		const int32_t cb_g = _ycbcr == 2 ? (_ycbcrFull ? -192 : -218) : (_ycbcrFull ? -352 : -401);
+		const int32_t cr_g = _ycbcr == 2 ? (_ycbcrFull ? -479 : -545) : (_ycbcrFull ? -731 : -833);
+		const int32_t cb_b = _ycbcr == 2 ? (_ycbcrFull ? 1900 : 2163) : (_ycbcrFull ? 1815 : 2066);
 
-			out[4 * i] = hm_clamp8(r);
-			out[4 * i + 1] = hm_clamp8(g);
-			out[4 * i + 2] = hm_clamp8(b);
-			out[4 * i + 3] = 255;
+		for (size_t j = 0; j < h; j++) {
+			const uint8_t *yl = luma + j * lumaRow, *cl = chroma + MIN(j >> 1, ch - 1) * chromaRow;
+			uint8_t *out = rows + j * w * 4;
+
+			for (size_t i = 0; i < pairEnd; i += 2) {
+				const int32_t cb = (int32_t)cl[i] - 128, cr = (int32_t)cl[i + 1] - 128;
+				const int32_t dr = cr_r * cr + 512, dg = cb_g * cb + cr_g * cr + 512, db = cb_b * cb + 512;
+				const int32_t y0 = cy * ((int32_t)yl[i] - yo), y1 = cy * ((int32_t)yl[i + 1] - yo);
+
+				out[4 * i] = hm_clamp8_int((y0 + dr) >> 10);
+				out[4 * i + 1] = hm_clamp8_int((y0 + dg) >> 10);
+				out[4 * i + 2] = hm_clamp8_int((y0 + db) >> 10);
+				out[4 * i + 3] = 255;
+				out[4 * i + 4] = hm_clamp8_int((y1 + dr) >> 10);
+				out[4 * i + 5] = hm_clamp8_int((y1 + dg) >> 10);
+				out[4 * i + 6] = hm_clamp8_int((y1 + db) >> 10);
+				out[4 * i + 7] = 255;
+			}
+			for (size_t i = pairEnd; i < w; i++) {
+				const size_t c = (cw - 1) * 2;
+				const int32_t cb = (int32_t)cl[c] - 128, cr = (int32_t)cl[c + 1] - 128;
+				const int32_t y = cy * ((int32_t)yl[i] - yo);
+
+				out[4 * i] = hm_clamp8_int((y + cr_r * cr + 512) >> 10);
+				out[4 * i + 1] = hm_clamp8_int((y + cb_g * cb + cr_g * cr + 512) >> 10);
+				out[4 * i + 2] = hm_clamp8_int((y + cb_b * cb + 512) >> 10);
+				out[4 * i + 3] = 255;
+			}
 		}
 	}
 	(void)hakios_metal_texture_replace(_texture, 0, 0, (unsigned)w, (unsigned)h, rows, (uint64_t)w * 4);
-	free(rows);
 }
 
 - (void)hakiosRefreshShadow
@@ -5007,17 +5079,23 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (_ycbcr != 0) {
 		[self hakiosConvertYCbCr];
 	} else {
-		(void)hakios_metal_texture_replace(_texture, 0, 0, hakios_metal_texture_width(_texture), hakios_metal_texture_height(_texture),
-						   IOSurfaceGetBaseAddress(_iosurface), (uint64_t)IOSurfaceGetBytesPerRow(_iosurface));
-		/* a copy something writes keeps what it took, for -hakiosWriteBackShadow to tell its own drawing from */
-		if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
-			const size_t bytes = IOSurfaceGetBytesPerRow(_iosurface) * IOSurfaceGetHeight(_iosurface);
+		void *surfacePtr = NULL;
+		size_t rowBytes = 0, height = 0;
 
-			if (_shadowBase == NULL) {
-				_shadowBase = malloc(bytes);
-			}
-			if (_shadowBase != NULL) {
-				memcpy(_shadowBase, IOSurfaceGetBaseAddress(_iosurface), bytes);
+		hm_surface_plane_info(_iosurface, _iosurfacePlane, &surfacePtr, &rowBytes, &height);
+		if (surfacePtr != NULL && rowBytes != 0) {
+			(void)hakios_metal_texture_replace(_texture, 0, 0, hakios_metal_texture_width(_texture), hakios_metal_texture_height(_texture),
+							   surfacePtr, (uint64_t)rowBytes);
+			/* a copy something writes keeps what it took, for -hakiosWriteBackShadow to tell its own drawing from */
+			if ((_usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) != 0) {
+				const size_t bytes = rowBytes * height;
+
+				if (_shadowBase == NULL) {
+					_shadowBase = malloc(bytes);
+				}
+				if (_shadowBase != NULL) {
+					memcpy(_shadowBase, surfacePtr, bytes);
+				}
 			}
 		}
 	}

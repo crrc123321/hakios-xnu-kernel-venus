@@ -926,6 +926,35 @@ ptr_offset(struct air_ctx *c, struct air_ptr ptr)
 }
 
 nir_def *
+air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align);
+
+static struct air_val *
+air_load_ptr_val(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
+{
+   if (type->kind == AIR_TYPE_ARRAY || type->kind == AIR_TYPE_STRUCT) {
+      unsigned n = type->kind == AIR_TYPE_ARRAY ? type->count : type->num_members;
+      struct air_val *agg = air_val_agg(c, n);
+      uint64_t elem_stride = type->kind == AIR_TYPE_ARRAY ? air_type_alloc_size(c->m, type->elem) : 0;
+      for (unsigned i = 0; i < n; i++) {
+         const struct air_type *et = type->kind == AIR_TYPE_ARRAY ? type->elem : type->members[i];
+         uint64_t moff = type->kind == AIR_TYPE_ARRAY ? (uint64_t)i * elem_stride
+                                                      : air_struct_member_offset(c->m, type, i);
+         struct air_ptr ep = ptr;
+         if (moff) {
+            ep.offset = ptr.offset ? nir_iadd_imm(&c->b, ptr.offset, moff)
+                                   : nir_imm_int(&c->b, moff);
+         }
+         agg->elems[i] = air_load_ptr_val(c, ep, et, moff ? 0 : align);
+         if (!agg->elems[i])
+            return NULL;
+      }
+      return agg;
+   }
+   nir_def *res = air_load_ptr(c, ptr, type, align);
+   return res ? air_val_ssa(c, res) : NULL;
+}
+
+nir_def *
 air_load_ptr(struct air_ctx *c, struct air_ptr ptr, const struct air_type *type, unsigned align)
 {
    unsigned comps = air_nir_components(type);
@@ -3647,10 +3676,10 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
          air_set(c, &in->base, res);
          return true;
       }
-      nir_def *res = air_load_ptr(c, p->ptr, in->base.type, in->align);
+      struct air_val *res = air_load_ptr_val(c, p->ptr, in->base.type, in->align);
       if (!res)
          return false;
-      air_set(c, &in->base, air_val_ssa(c, res));
+      air_set(c, &in->base, res);
       return true;
    }
    case AIR_OP_STORE: {

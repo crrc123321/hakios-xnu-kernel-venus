@@ -19,14 +19,18 @@ struct adreno_board_profile {
 	uint32_t speed_fuse, gaming_fuse, highest_bank_bit;
 	uint32_t gcc_debug_gpucc;
 	bool zap_must_authenticate;             /* stop when TrustZone does not confirm the zap shader */
+	uint64_t zap_memory;
 	uint32_t speed_count, default_speed;    /* speeds[0] is "off": the board's speeds follow from 1 */
 	struct adreno_speed speeds[6];
 };
 
-/* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. */
+/* A642's patch high nibble encodes target, not patch: GMU expects it in [31:28]. A660 takes chip_id directly. */
 static uint32_t
 adreno642_gmu_chip_id(uint32_t chip)
 {
+	if (chip == 0x06060001u) {
+		return chip;
+	}
 	return (chip & 0xffff0000) | ((chip >> 8 & 0xff) << 12) |
 	       ((chip & 0xf) << 8) | ((chip >> 4 & 0xf) << 28);
 }
@@ -60,6 +64,7 @@ adreno_profile_for_board(void)
 	p->highest_bank_bit = board->gpu.highest_bank_bit;
 	p->gcc_debug_gpucc = board->gpu.gcc_debug_gpucc;
 	p->zap_must_authenticate = board->gpu.zap_must_authenticate != 0;
+	p->zap_memory = board->gpu.zap_memory;
 	p->speed_count = board->gpu.speed_count + 1u;
 	p->default_speed = board->gpu.default_speed;
 	p->speeds[0] = (struct adreno_speed){ 0, 0 };

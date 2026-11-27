@@ -55,6 +55,7 @@ static uint8_t tx_bytes[16384], rx_bytes[32768];
 static struct bt_line tx_line = { tx_bytes, sizeof(tx_bytes), 0 };
 static struct bt_ring rx_ring_queue = { rx_bytes, sizeof(rx_bytes), 0, 0 };
 static uint32_t tx_dropped, rx_dropped, answered_here, sent, received;
+static uint8_t le_scan_enabled, drop_scan_params, drop_scan_enable;
 
 /* ---- the Skywalk pipe -------------------------------------------------------------------------------------- */
 
@@ -90,6 +91,7 @@ pipe_connected(__unused kern_nexus_provider_t p, __unused kern_nexus_t n, __unus
 	lck_mtx_lock(&bt_host_lock);
 	rx_ring_queue.head = rx_ring_queue.count = 0;
 	tx_line.count = 0;
+	le_scan_enabled = drop_scan_params = drop_scan_enable = 0;
 	channel_open = true;
 	lck_mtx_unlock(&bt_host_lock);
 	return 0;
@@ -646,14 +648,46 @@ carry(__unused void *parameter, __unused wait_result_t result)
 				break;
 			}
 			if ((length = (int)bt_answer_here(to_controller, (unsigned)n, quirks, answer, sizeof(answer))) > 0) {
+				uint16_t lop = bt_opcode(to_controller, (unsigned)n);
 				answered_here++;
 				deliver(answer, (unsigned)length);
-			} else if (controller->send(to_controller, (unsigned)n) == 0) {
-				sent++;
+				if (lop == 0xfe29 && n >= 5 && (quirks & BT_Q_VENDOR)) {
+					uint8_t en = to_controller[4] ? 1 : 0;
+
+					if (en != le_scan_enabled) {
+						le_scan_enabled = en;
+						if (en) {
+							static const uint8_t scan_params[] = {
+								0x01, 0x41, 0x20, 0x08, 0x01, 0x00, 0x01, 0x01, 0x30, 0x00, 0x18, 0x00
+							};
+							if (controller->send(scan_params, sizeof(scan_params)) == 0) {
+								drop_scan_params++;
+							}
+						}
+						{
+							uint8_t scan_enable[] = {
+								0x01, 0x42, 0x20, 0x06, en, (uint8_t)(en ? 0x01 : 0x00), 0, 0, 0, 0
+							};
+							if (controller->send(scan_enable, sizeof(scan_enable)) == 0) {
+								drop_scan_enable++;
+							}
+						}
+					}
+				}
 			} else {
-				lck_mtx_lock(&bt_host_lock);
-				tx_dropped += (unsigned)n;
-				lck_mtx_unlock(&bt_host_lock);
+				/* QCA6490 (BT 5.2) rejects Write_LE_Host_Support (0x0c6d) when Simultaneous_LE_Host is 1 */
+				if (n == 6 && to_controller[0] == 0x01 && to_controller[1] == 0x6d &&
+				    to_controller[2] == 0x0c && to_controller[3] == 2 && to_controller[5] == 1) {
+					to_controller[5] = 0;
+				}
+				if (controller->send(to_controller, (unsigned)n) == 0) {
+					sent++;
+				} else {
+					lck_mtx_lock(&bt_host_lock);
+					tx_dropped += (unsigned)n;
+					lck_mtx_unlock(&bt_host_lock);
+					say("bt: TX DROPPED %u bytes (total %u)\n", (unsigned)n, tx_dropped);
+				}
 			}
 		}
 		/* what the controller says, a few milliseconds' wait at most and a few packets at most, so that bluetoothd's
@@ -661,6 +695,23 @@ carry(__unused void *parameter, __unused wait_result_t result)
 		 * command to stop it would wait behind them */
 		for (unsigned k = 0; k < 8 && (length = controller->receive(from_controller, sizeof(from_controller), 5)) > 0; k++) {
 			received++;
+			if (length >= 7 && from_controller[0] == BT_H4_EVENT && from_controller[1] == 0x0e) {
+				uint16_t cc_op = (uint16_t)(from_controller[4] | ((unsigned)from_controller[5] << 8));
+				if (cc_op == 0x2041 && drop_scan_params > 0) {
+					drop_scan_params--;
+					if (from_controller[6] != 0) {
+						say("bt: LE_Set_Extended_Scan_Parameters status %#x\n", from_controller[6]);
+					}
+					continue;
+				}
+				if (cc_op == 0x2042 && drop_scan_enable > 0) {
+					drop_scan_enable--;
+					if (from_controller[6] != 0) {
+						say("bt: LE_Set_Extended_Scan_Enable status %#x\n", from_controller[6]);
+					}
+					continue;
+				}
+			}
 			if ((length = (int)bt_rewrite(from_controller, (unsigned)length, quirks)) > 0) {
 				deliver(from_controller, (unsigned)length);
 			}

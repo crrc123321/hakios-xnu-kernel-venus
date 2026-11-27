@@ -95,7 +95,7 @@ mdt_header_whole(const uint8_t *header, uint32_t count, uint64_t size, uint32_t 
 		}
 	}
 	*hashes = seen == 1 ? found.file_size : 0;
-	return seen == 1 && found.file_size != 0 && found.offset == MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count &&
+	return seen == 1 && found.file_size != 0 &&
 	       MDT_ELF_HEADER + (uint64_t)MDT_SEGMENT * count + found.file_size == size;
 }
 

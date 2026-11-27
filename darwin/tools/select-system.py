@@ -44,7 +44,7 @@ WHOLE = ('usr/libexec/', 'usr/sbin/', 'usr/bin/', 'usr/lib/', 'usr/share/', 'sbi
 # News refuses to start without its own -- "a legal requirement"; nor Health, the plug-ins the Health
 # application and its daemon are made of: both stop with a fatal error when the directory is not there.
 # Of Health only the pictures and films of the activity awards are left out, see SKIP_PREFIX and HEALTH)
-SKIP_SYSTEM_LIBRARY = ('LinguisticData', 'PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
+SKIP_SYSTEM_LIBRARY = ('PreinstalledAssetsV2', 'NanoTimeKit', 'Audio',
                        'Assistant', 'AccessibilityBundles',
                        'VideoProcessors', 'ScreenReader', 'Photos', 'Carrier Bundles', 'NanoPreferenceBundles',
                        'ImagingNetworks', 'ProductDocuments', 'AppPlaceholders', 'UserNotifications',
@@ -100,8 +100,28 @@ BIG_PROGRAM = 10 << 20           # daemons bigger than this (locationd, lskdd, .
 # N104/VAD/n104_actuator_general") and CoreHaptics made no engine.
 AUDIO = ('Library/Audio/Plug-Ins/', 'Library/Audio/Tunings/',
          'System/Library/Audio/UISounds/')
-SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/',)
-KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB')
+TONES = ('Library/Ringtones/',
+         'System/Library/PrivateFrameworks/ToneLibrary.framework/AlertTones/')
+RING_KEEP = {
+    'Library/Ringtones/Alarm.m4r',
+    'Library/Ringtones/Apex.m4r',
+    'Library/Ringtones/Beacon.m4r',
+    'Library/Ringtones/Bulletin.m4r',
+    'Library/Ringtones/Digital.m4r',
+    'Library/Ringtones/Doorbell.m4r',
+    'Library/Ringtones/Harp.m4r',
+    'Library/Ringtones/Marimba.m4r',
+    'Library/Ringtones/Old Phone.m4r',
+    'Library/Ringtones/Opening.m4r',
+    'Library/Ringtones/Piano Riff.m4r',
+    'Library/Ringtones/Presto.m4r',
+    'Library/Ringtones/Radar.m4r',
+    'Library/Ringtones/Reflection.m4r',
+    'Library/Ringtones/Signal.m4r',
+}
+SKIP_AUDIO = ('System/Library/Audio/UISounds/nano/', 'System/Library/Audio/UISounds/New/')
+KEEP_LANG = ('en', 'Base', 'English', 'en_US', 'en_GB',
+             'zh', 'zh_CN', 'zh_HK', 'zh_TW', 'zh-Hans', 'zh-Hant')
 
 
 def entries(listing):
@@ -140,12 +160,22 @@ def mode_bits(text):
     return mode
 
 
+LINGUISTIC = 'System/Library/LinguisticData/'
+LINGUISTIC_KEEP = ('en/', 'zh/', 'RequiredAssets_en.bundle/', 'RequiredAssets_zh.bundle/',
+                   'RequiredAssets_zh-Hans.bundle/', 'RequiredAssets_zh-Hant.bundle/')
+
+
 def wanted_file(path, size):
     lproj = re.search(r'/([^/]+)\.lproj/', path)
     if lproj and lproj.group(1) not in KEEP_LANG:
         return False
+    if path.startswith(LINGUISTIC):
+        rest = path[len(LINGUISTIC):]
+        return '/' not in rest or rest.startswith(LINGUISTIC_KEEP)
     if path.startswith(AUDIO):
         return not path.startswith(SKIP_AUDIO) and '.espresso.' not in path
+    if path.startswith(TONES):
+        return True
     if path.startswith(SKIP_PREFIX):
         return False
     if path.startswith('System/Library/Fonts/'):

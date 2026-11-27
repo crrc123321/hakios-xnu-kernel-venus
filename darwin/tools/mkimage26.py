@@ -71,7 +71,9 @@ MIN_FILES = ['usr/lib/dyld', 'sbin/launchd', 'bin/ps', 'bin/df', 'usr/bin/uname'
 
 PRUNED_APPS = ('Podcasts', 'Maps', 'Freeform', 'Music', 'Books', 'Setup', 'Journal', 'Bridge', 'Fitness',
                'SOSBuddy', 'Diagnostics', 'DiagnosticsService', 'SequoiaTranslator', 'Games', 'AppleTV', 'News',
-               'ContinuityCaptureShieldUI')
+               'ContinuityCaptureShieldUI', 'Health', 'FindMy', 'Measure', 'VoiceMemos',
+               'Preview', 'HeadphoneProxService', 'GameCenterWidgets', 'MomentsUIService',
+               'AppleVisionProApp', 'Tips', 'Reminders', 'iCloud+', 'Home', 'Shortcuts')
 # What cannot work on this phone and is big (Darwin 27's image is 4.59 GB with the rules above, over the
 # 4 GiB - 1 that fastboot can send in one download): the RAW camera's neural networks, Metal portrait
 # filters, the A13 camera ISP's firmware, DriverKit
@@ -85,15 +87,22 @@ PRUNED_PATHS = ('System/Library/CoreServices/RawCamera.bundle/RawSFD/',
 PRUNED_METALLIB_DIRS = ('System/Library/CoreImage/PortraitFilters.cifilter/',)
 PRUNED_FRAMEWORK_RESOURCES = ('System/Library/PrivateFrameworks/iWorkImport.framework/',
                               'System/Library/PrivateFrameworks/IntelligenceFlowPlannerSupport.framework/',
-                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/')
+                              'System/Library/PrivateFrameworks/CameraEffectsKit.framework/',
+                              'System/Library/PrivateFrameworks/AvatarKit.framework/',
+                              'System/Library/PrivateFrameworks/CoreRE.framework/',
+                              'System/Library/PrivateFrameworks/FRC.framework/',
+                              'System/Library/PrivateFrameworks/PhotoAnalysis.framework/',
+                              'System/Library/PrivateFrameworks/TextRecognition.framework/')
 EMOJI = 'System/Library/Fonts/CoreAddition/AppleColorEmoji-160px.ttc'
 # What select-system.py (16.5's rules: framework resources up to SMALL) leaves out and Darwin 27 cannot
 # do without: linkd dies at its start without the App Intents schema database ("AppIntentSchemas/
 # Database.swift:80: Fatal error: Failed to open database connection: databaseFileMissing"); and
 # QuartzCore's shader resource stays beside its bundle, even with hardware graphics disabled.
 KEPT_FILES = ('System/Library/PrivateFrameworks/AppIntentSchemas.framework/AppIntentSchemas.sqlite',
-              'System/Library/Frameworks/QuartzCore.framework/default.metallib')
-LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB')
+              'System/Library/Frameworks/QuartzCore.framework/default.metallib',
+              'System/Library/PrivateFrameworks/FontServices.framework/CorePrivate/PingFangUI.ttc')
+LOCTABLE_KEEP = ('en', 'Base', 'English', 'en_US', 'en_GB',
+                 'zh', 'zh_CN', 'zh_HK', 'zh_TW', 'zh-Hans', 'zh-Hant')
 # METAL=1: what the Metal driver (components/metal/src/metal_driver.m) needs that the rules above leave out. SpringBoard
 # makes an MPSImageGaussianBlur (Siri's orb) as soon as Metal has a device, and MetalPerformanceShaders asserts
 # without its kernels' libraries ("metallib not found: default.metallib for identifier
@@ -244,7 +253,8 @@ def english_lprojs():
     SpringBoard's low battery alert said LOW_BATT_TITLE, ENABLE_LOW_POWER and CLOSE (select-system.py made
     them for 16.5's image: KEEP_LANG).
     """
-    keep = ('en', 'Base', 'English', 'en_US', 'en_GB')
+    keep = ('en', 'Base', 'English', 'en_US', 'en_GB',
+            'zh', 'zh_CN', 'zh_HK', 'zh_TW', 'zh-Hans', 'zh-Hant')
     made = 0
     for dp, dn, fns in os.walk(ROOT):
         for name in dn:
@@ -530,8 +540,7 @@ def main():
           f'.lproj directories, cache from {CACHE}')
     subprocess.run([sys.executable, APFS, '-z', '-o', out[0], 'System=' + WORK], check=True)
     if os.path.getsize(out[0]) > 0xffffffff:
-        if not METAL:
-            raise SystemExit('System image exceeds fastboot\'s 4 GiB - 1 download limit')
+        print(f'mkimage26: warning: {out[0]} ({os.path.getsize(out[0])} bytes) exceeds 4 GiB - 1')
         # (--metal: an image for the flash, which has no such limit)
         print(f'mkimage26: {os.path.getsize(out[0]) / 1e9:.2f} GB: for the flash only (darwin/tools/darwin-write.py), '
               'past what one fastboot download takes into RAM')

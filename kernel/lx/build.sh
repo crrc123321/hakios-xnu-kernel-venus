@@ -70,6 +70,78 @@ if [ "$(cat src/.release 2>/dev/null)" != "$VERSION $SHA256" ]; then
 fi
 [ "$1" = fetch ] && { echo "lx/build.sh: ath11k of Linux $VERSION: $B/src/ath11k"; exit 0; }
 W=$ROOT/kernel/lx
+python3 - "$B/src" "$B/src-patched" <<'PY'
+import os, re, shutil, sys
+src_dir, dst_dir = sys.argv[1], sys.argv[2]
+tag = "qca6490-hw10-v2"
+tag_file = os.path.join(dst_dir, ".profile")
+if os.path.isdir(dst_dir) and open(tag_file).read().strip() == tag if os.path.exists(tag_file) else False:
+    sys.exit(0)
+if os.path.exists(dst_dir):
+    shutil.rmtree(dst_dir)
+shutil.copytree(src_dir, dst_dir)
+
+def patch_file(rel, fn):
+    p = os.path.join(dst_dir, "ath11k", rel)
+    old = open(p).read()
+    new = fn(old)
+    assert new != old, f"patch had no effect on {rel}"
+    open(p, "w").write(new)
+
+patch_file("core.h", lambda s: s.replace(
+    "\tATH11K_HW_WCN6855_HW20,\n",
+    "\tATH11K_HW_QCA6490_HW10 = 100,\n\tATH11K_HW_WCN6855_HW20,\n", 1
+).replace(
+    "extern const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6390[];\n",
+    "extern const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6390[];\n"
+    "extern const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6490[];\n", 1
+))
+
+patch_file("ce.h", lambda s: s.replace(
+    "extern const struct ce_attr ath11k_host_ce_config_qca6390[];\n",
+    "extern const struct ce_attr ath11k_host_ce_config_qca6390[];\n"
+    "extern const struct ce_attr ath11k_host_ce_config_qca6490[];\n", 1
+))
+
+def add_ce_qca6490(s):
+    m = re.search(r"const struct ce_attr ath11k_host_ce_config_qca6390\[\] = \{.*?\n\};\n", s, re.S)
+    assert m, "ath11k_host_ce_config_qca6390 not found"
+    block = m.group(0).replace("ath11k_host_ce_config_qca6390", "ath11k_host_ce_config_qca6490", 1)
+    block = re.sub(r"(/\* CE2:.*?\n\t\{\n.*?\n\t\t\.src_sz_max = )2048,", r"\g<1>3200,", block, count=1, flags=re.S)
+    return s[:m.end()] + "\n" + block + s[m.end():]
+patch_file("ce.c", add_ce_qca6490)
+
+def add_tce_qca6490(s):
+    m = re.search(r"const struct ce_pipe_config ath11k_target_ce_config_wlan_qca6390\[\] = \{.*?\n\};\n", s, re.S)
+    assert m, "ath11k_target_ce_config_wlan_qca6390 not found"
+    block = m.group(0).replace("ath11k_target_ce_config_wlan_qca6390", "ath11k_target_ce_config_wlan_qca6490", 1)
+    block = re.sub(r"(/\* CE2:.*?\n\t\{\n.*?\n\t\t\.nbytes_max = __cpu_to_le32\()2048\),", r"\g<1>3200),", block, count=1, flags=re.S)
+    return s[:m.end()] + "\n" + block + s[m.end():]
+patch_file("hw.c", add_tce_qca6490)
+
+def add_qca6490_hw_params(s):
+    idx = s.index('\t\t.name = "wcn6855 hw2.0",')
+    start = s.rindex('\t{\n', 0, idx)
+    end = s.index('\n\t},', idx) + 3
+    qca = s[start:end]
+    for old, new in [
+        ('"wcn6855 hw2.0"', '"qca6490 hw1.0 (lemonade)"'),
+        ('ATH11K_HW_WCN6855_HW20', 'ATH11K_HW_QCA6490_HW10'),
+        ('"WCN6855/hw2.0"', '"QCA6490/hw1.0"'),
+        ('.internal_sleep_clock = true,', '.internal_sleep_clock = false,'),
+        ('.host_ce_config = ath11k_host_ce_config_qca6390,', '.host_ce_config = ath11k_host_ce_config_qca6490,'),
+        ('.target_ce_config = ath11k_target_ce_config_wlan_qca6390,', '.target_ce_config = ath11k_target_ce_config_wlan_qca6490,'),
+        ('.idle_ps = true,', '.idle_ps = false,'),
+        ('.supports_sta_ps = true,', '.supports_sta_ps = false,'),
+        ('.supports_suspend = true,', '.supports_suspend = false,'),
+        ('.global_reset = true,', '.global_reset = false,'),
+    ]:
+        assert old in qca, f"missing {old}"
+        qca = qca.replace(old, new, 1)
+    return s[:start] + qca + ",\n" + s[start:]
+patch_file("core.c", add_qca6490_hw_params)
+open(tag_file, "w").write(tag + "\n")
+PY
 
 # --- FreeBSD's LinuxKPI and the kernel headers under it, with our patches on top. When the patches
 # change, the tree is taken from the archive again (as components/metal/tools/mk-mesa.sh does with Mesa's).
@@ -126,7 +198,7 @@ CFLAGS="-mkernel -mgeneral-regs-only -fno-builtin -fno-common -ffreestanding -fn
 	-I$W/include -Igen -I$S -I$S/contrib/ck/include
 	-I$S/compat/linuxkpi/common/include -I$S/compat/linuxkpi/dummy/include
 	-include $S/compat/linuxkpi/common/include/linux/kconfig.h -DLINUXKPI_VERSION=70000"
-DFLAGS="-Isrc/ath11k -Isrc -include $W/include/lx_prelude.h -DCONFIG_ATH11K_AHB -DCONFIG_ATH11K_DEBUG
+DFLAGS="-Isrc-patched/ath11k -Isrc-patched -include $W/include/lx_prelude.h -DCONFIG_ATH11K_AHB -DCONFIG_ATH11K_DEBUG
 	-DKBUILD_MODNAME=\"ath11k\""
 # two headers are the kernel's: what it offers this object (kernel/lx/include/lx_os.h), and its QMI
 # helpers (kernel/lx/include/linux/soc/qcom/qmi.h)
@@ -144,7 +216,7 @@ compile() {		# compile SOURCE OBJECT [FLAGS]: only when the object is older than
 	fi
 	$CC $CFLAGS "$@" -MMD -MF "$obj.d" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
 }
-for f in $DRIVER; do compile src/ath11k/$f.c obj/ath11k_$f.o $DFLAGS & done
+for f in $DRIVER; do compile src-patched/ath11k/$f.c obj/ath11k_$f.o $DFLAGS & done
 for f in "$W"/src/*.c; do [ -f "$f" ] && compile "$f" obj/lx_$(basename "$f" .c).o $DFLAGS -I$W/src & done
 wait
 bad=

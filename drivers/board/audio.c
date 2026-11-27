@@ -257,6 +257,15 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static uint32_t volume_below, volume_generation;
 static bool volume_muted;
 
+/* Called only by the sink callback while audio_play() holds audio_lock. */
+bool
+hakios_audio_sink_muted(void)
+{
+	return volume_generation == 0 || volume_muted;
+}
+
+#include "audio_volume.inc"
+
 static int
 audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
 {

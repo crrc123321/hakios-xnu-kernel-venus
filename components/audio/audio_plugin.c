@@ -58,6 +58,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <sys/ioctl.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -272,6 +273,7 @@ static pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t volume_lock = PTHREAD_MUTEX_INITIALIZER;
 static int sink = -1;                   /* /dev/hakios-audio */
 static Float64 ticks_per_frame;
+static bool time_patched;
 static UInt64 written, refused;         /* frames since the speaker's I/O started */
 static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
 static Float32 volume = 1.0f;           /* the speaker's volume control, 0 to 1 (Darwin sets it once it routes there) */
@@ -386,8 +388,10 @@ initialize(__unused AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef 
 	host = the_host;
 	mach_timebase_info(&timebase);
 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / HAKIOS_AUDIO_RATE;
+	time_patched = timebase.numer == 625 && timebase.denom == 12;
 	sink = open(HAKIOS_AUDIO_DEVICE, O_WRONLY);
-	say("hakios: audio: the speaker is with the HAL (%s: %s)\n", HAKIOS_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
+	say("hakios: audio: the speaker is with the HAL (%s: %s; timebase %u/%u, rt24=%d)\n", HAKIOS_AUDIO_DEVICE,
+	    sink < 0 ? strerror(errno) : "open", timebase.numer, timebase.denom, time_patched);
 	return 0;
 }
 
@@ -1033,7 +1037,7 @@ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unu
 	pthread_mutex_lock(&lock);
 	first = d->running++ == 0;
 	if (first) {
-		__atomic_store_n(&d->anchor, mach_absolute_time(), __ATOMIC_RELEASE);
+		__atomic_store_n(&d->anchor, time_patched ? 0 : mach_absolute_time(), __ATOMIC_RELEASE);
 		if (d->object == OBJECT_SPEAKER) {
 			written = refused = 0;
 		}
@@ -1092,13 +1096,39 @@ static OSStatus
 get_zero_time_stamp(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client,
     Float64 *sample_time, UInt64 *host_time, UInt64 *seed)
 {
-	Float64 ticks_per_period = ticks_per_frame * TIMESTAMP_PERIOD;
-	UInt64 now = mach_absolute_time(), anchor, periods;
+	static __thread int rt_mode;
+	Float64 tpf = ticks_per_frame;
+	Float64 ticks_per_period;
+	UInt64 now, anchor, periods;
 	struct device *d = device_of(object);
 
 	if (d == NULL) {
 		return kAudioHardwareBadObjectError;
 	}
+	if (time_patched) {
+		if (!rt_mode) {
+			thread_time_constraint_policy_data_t tc;
+			mach_msg_type_number_t count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+			boolean_t get_default = FALSE;
+			if (thread_policy_get(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY,
+			    (thread_policy_t)&tc, &count, &get_default) == KERN_SUCCESS && !get_default) {
+				rt_mode = 1;
+			}
+		}
+		now = mach_absolute_time();
+		if (!rt_mode) {
+			*sample_time = 0;
+			*host_time = now;
+			*seed = 1;
+			return 0;
+		}
+		tpf = 500.0;
+		UInt64 expected = 0;
+		__atomic_compare_exchange_n(&d->anchor, &expected, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	} else {
+		now = mach_absolute_time();
+	}
+	ticks_per_period = tpf * TIMESTAMP_PERIOD;
 	anchor = __atomic_load_n(&d->anchor, __ATOMIC_ACQUIRE);
 	periods = now > anchor ? (UInt64)((Float64)(now - anchor) / ticks_per_period) : 0;
 	/* (the last period that began at or before now, its start rounded as the host time given is) */

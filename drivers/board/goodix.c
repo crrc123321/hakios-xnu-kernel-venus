@@ -1182,13 +1182,18 @@ focaltech_poll(void)
 
 static bool looking_only;              /* touchscreen=-1 */
 
+#include "st_fts.h"
+
 /* Which touch chip is on this board. */
-enum touch_chip { TOUCH_GOODIX, TOUCH_FOCALTECH };
+enum touch_chip { TOUCH_GOODIX, TOUCH_FOCALTECH, TOUCH_ST_FTS };
 static enum touch_chip touch_chip;
 
 static enum touch_chip
 touch_chip_detect(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_TOUCH_ST_FTS)) {
+		return TOUCH_ST_FTS;
+	}
 	gpio_configure(PIN_FOCALTECH_ID, 0, PULL_NONE, 2, false);
 	gpio_configure(PIN_GOODIX_ID, 0, PULL_NONE, 2, false);
 	if (gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID)) {
@@ -1200,6 +1205,9 @@ touch_chip_detect(void)
 static bool
 chip_probe(bool verbose)
 {
+	if (touch_chip == TOUCH_ST_FTS) {
+		return st_fts_probe(verbose);
+	}
 	if (touch_chip == TOUCH_FOCALTECH) {
 		return focaltech_probe(verbose);
 	}
@@ -1210,7 +1218,9 @@ chip_probe(bool verbose)
 static void
 chip_poll(void)
 {
-	if (touch_chip == TOUCH_FOCALTECH) {
+	if (touch_chip == TOUCH_ST_FTS) {
+		st_fts_poll();
+	} else if (touch_chip == TOUCH_FOCALTECH) {
 		focaltech_poll();
 	} else {
 		goodix_poll();
@@ -1236,6 +1246,14 @@ chip_look(void)
 static void
 show_state(const char *when)
 {
+	if (hakios_board_has(HAKIOS_HAS_TOUCH_ST_FTS)) {
+		printf("st_fts: %s: votes %#x, clocks %#x %#x %#x, rate cfg %#x dfs %#x; pins cs/clk/mosi/miso cfg %#x %#x %#x %#x,"
+		    " reset %#x/%u, int %#x/%u, avdd %#x/%u\n", when, rd(GCC_VOTE), rd(GCC_QUP_M_AHB_CBCR),
+		    rd(GCC_QUP_S_AHB_CBCR), rd(GCC_SE_CBCR), rd(GCC_SE_CFG), rd(GCC_SE_DFSR), rd(GPIO_CFG(PIN_CS)),
+		    rd(GPIO_CFG(PIN_CLK)), rd(GPIO_CFG(PIN_MOSI)), rd(GPIO_CFG(PIN_MISO)), rd(GPIO_CFG(PIN_RESET)),
+		    rd(GPIO_IO(PIN_RESET)), rd(GPIO_CFG(PIN_INT)), rd(GPIO_IO(PIN_INT)), rd(GPIO_CFG(PIN_AVDD)), rd(GPIO_IO(PIN_AVDD)));
+		return;
+	}
 	printf("goodix: %s: votes %#x, clocks %#x %#x %#x, rate cfg %#x dfs %#x; pins cs/clk/mosi/miso cfg %#x %#x %#x %#x,"
 	    " reset %#x/%u, int %#x/%u, avdd %#x/%u, straps %u %u\n", when, rd(GCC_VOTE), rd(GCC_QUP_M_AHB_CBCR),
 	    rd(GCC_QUP_S_AHB_CBCR), rd(GCC_SE_CBCR), rd(GCC_SE_CFG), rd(GCC_SE_DFSR), rd(GPIO_CFG(PIN_CS)),
@@ -1322,6 +1340,9 @@ use_engine_pins(void)
 static const char *
 chip_name(void)
 {
+	if (touch_chip == TOUCH_ST_FTS) {
+		return "st_fts";
+	}
 	return touch_chip == TOUCH_FOCALTECH ? "focaltech" : "goodix";
 }
 
@@ -1332,11 +1353,19 @@ bring_up(void)
 
 	show_state("as found");
 	touch_chip = touch_chip_detect();
-	printf("goodix: ID gpio%u=%u gpio%u=%u: selected %s\n", PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID,
-	    gpio_get(PIN_FOCALTECH_ID), chip_name());
+	if (touch_chip == TOUCH_ST_FTS) {
+		printf("st_fts: selected ST FTS (SPI)\n");
+	} else {
+		printf("goodix: ID gpio%u=%u gpio%u=%u: selected %s\n", PIN_GOODIX_ID, gpio_get(PIN_GOODIX_ID), PIN_FOCALTECH_ID,
+		    gpio_get(PIN_FOCALTECH_ID), chip_name());
+	}
 	if (!power_on()) {
 		printf("goodix: the chip's I/O supply is not on: nothing more powered or driven\n");
 		return false;
+	}
+	if (touch_chip == TOUCH_ST_FTS) {
+		gpio_output(PIN_RESET, true, PULL_UP, 8);
+		sleep_ms(100);
 	}
 
 	if (clocks_on()) {
@@ -1373,6 +1402,29 @@ bring_up(void)
 		if (chip_probe(true)) {
 			printf("goodix: %s answers on pins driven by hand (data in on gpio%u)\n", chip_name(), bitbang_in);
 			return true;
+		}
+	}
+	if (touch_chip == TOUCH_ST_FTS) {
+		bitbang_in = PIN_MISO;
+		bitbang_out = PIN_MOSI;
+		bitbang_init();
+		st_switch_to_spi4();
+		if (problem == NULL) {
+			use_engine_pins();
+			spi_transfer = geni_transfer;
+			if (chip_probe(true)) {
+				return true;
+			}
+		}
+		spi_transfer = bitbang_transfer;
+		for (int attempt = 0; attempt < 2; attempt++) {
+			bitbang_in = attempt == 0 ? PIN_MISO : PIN_MOSI;
+			bitbang_out = attempt == 0 ? PIN_MOSI : PIN_MISO;
+			bitbang_init();
+			if (chip_probe(true)) {
+				printf("st_fts: answers after 4-wire switch (data in on gpio%u)\n", bitbang_in);
+				return true;
+			}
 		}
 	}
 	show_state("no answer");
@@ -1509,10 +1561,11 @@ hakios_goodix_init(void)
 		printf("touch: disabled: the SoC file does not say where the pins, the clock controller and RPMh are (pins { }, clocks { }, rpmh { })\n");
 		return;
 	}
-	if (WIRED->serial_engine == 0 || WIRED->io_supply == NULL || WIRED->analog_enable < 0 || WIRED->vendor_pin[0] < 0 ||
-	    WIRED->vendor_pin[1] < 0 || WIRED->max_x < 2 || WIRED->max_y < 2) {
-		printf("touch: disabled: the board file does not say how the controller is wired (touch { }, with analog-enable, "
-		    "vendor-pins and coordinates)\n");
+	if (WIRED->serial_engine == 0 || WIRED->io_supply == NULL || WIRED->analog_enable < 0 ||
+	    (!hakios_board_has(HAKIOS_HAS_TOUCH_ST_FTS) && (WIRED->vendor_pin[0] < 0 || WIRED->vendor_pin[1] < 0)) ||
+	    WIRED->max_x < 2 || WIRED->max_y < 2) {
+		printf("touch: disabled: the board file does not say how the controller is wired (touch { }, with analog-enable "
+		    "and coordinates)\n");
 		return;
 	}
 	max_x = focaltech_max_x = WIRED->max_x;

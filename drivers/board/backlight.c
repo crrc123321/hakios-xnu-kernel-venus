@@ -367,7 +367,7 @@ static uint32_t found_dma_control;
 static bool
 dcs_send(uint32_t raw)
 {
-	uint32_t words[4], length = 0, control, dma_control;
+	uint32_t words[4], length = 0, control, dma_control, clk_ctrl;
 	unsigned n = bl_dcs_brightness_words(raw, profile.bytes, profile.little_endian, 0, words, &length);
 	bool sent, error;
 	uint64_t began = now_us();
@@ -382,6 +382,8 @@ dcs_send(uint32_t raw)
 		broken = true;
 		return false;
 	}
+	clk_ctrl = rd(dsi + 0x11c);
+	wr(dsi + 0x11c, clk_ctrl | (0x23fU | (1U << 8) | (1U << 9) | (1U << 11) | (1U << 21)));
 	if (profile.video_mode) {
 		/* between two frames: the end of one, then the command in the blanking after it */
 		int_clear(INT_VIDEO_DONE);
@@ -418,7 +420,7 @@ dcs_send(uint32_t raw)
 		wr(dsi + DSI_TEST_PATTERN_GEN_CMD_DMA_INIT_VAL, words[i]);
 	}
 	dma_control = found_dma_control;
-	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~(DMA_CTRL_BROADCAST | DMA_CTRL_LOW_POWER)) | DMA_CTRL_EMBEDDED);
+	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, (dma_control & ~DMA_CTRL_BROADCAST) | DMA_CTRL_EMBEDDED);
 	wr(dsi + DSI_DMA_CMD_LENGTH, length);
 	wr(dsi + DSI_CMD_MODE_DMA_SW_TRIGGER, 1);
 	sent = int_wait(INT_CMD_DMA_DONE, 20000);
@@ -428,6 +430,7 @@ dcs_send(uint32_t raw)
 	delay(1);
 	wr(dsi + DSI_TPG_DMA_FIFO_RESET, 0);
 	wr(dsi + DSI_COMMAND_MODE_DMA_CTRL, dma_control);
+	wr(dsi + 0x11c, clk_ctrl);
 	if (!found_cmd_mode) {
 		wr(dsi + DSI_CTRL, rd(dsi + DSI_CTRL) & ~DSI_CTRL_CMD_MODE);
 	}

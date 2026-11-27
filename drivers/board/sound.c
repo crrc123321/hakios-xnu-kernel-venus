@@ -81,6 +81,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <vm/pmap.h>
 #include <sys/systm.h>
 #include <sys/board/audio.h>
 #include <vm/vm_kern.h>
@@ -102,6 +103,13 @@ static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up
 static uint32_t level, seconds = 3, below = 240, pause_ms = 1000, gain = HAKIOS_GUARD_MAX_GAIN;
 static uint32_t guard_as = UINT32_MAX;  /* boot-arg sound_guard_as=N: the guard reckons the amplifiers at most N under (a test) */
 static char last_write[96] = "nothing written";
+static bool venus_digital_route, venus_physical_route;
+static volatile uint32_t venus_guard_below = HAKIOS_GUARD_SILENT;
+static volatile uint32_t venus_tone_frames;
+static uint32_t venus_output_ceiling;
+static uint64_t venus_nonzero_frames, venus_muted_frames;
+static uint32_t venus_darwin_underflows, venus_ring_hold, venus_ring_empty, venus_amp_hold;
+static bool venus_ring_primed;
 
 /* ---- what is said: to the loader's log as well, as it happens ---------------------------------------- */
 
@@ -1034,7 +1042,7 @@ play(uint32_t ms, bool amplifiers)
  * (and fades them in to sound_below) when a write is not silence, and stops them after three
  * seconds of silence or no writes.
  */
-#define RING_FRAMES             32768           /* 0.68 s; a power of two, the indices run on and wrap */
+#define RING_FRAMES             65536           /* 1.36 s; a power of two, the indices run on and wrap */
 #define SILENCE                 8               /* samples no larger than this are silence (as board/audio.c's) */
 #define QUIET_BEFORE_OFF_US     3000000ull
 
@@ -1052,9 +1060,16 @@ darwin_sink(const int16_t *frames, uint32_t count)
 {
 	uint32_t head = ring_head, room = RING_FRAMES - (head - ring_tail), taken = count < room ? count : room;
 	bool sound = false;
+	bool muted = venus_digital_route && hakios_audio_sink_muted();
 
+	if (muted) {
+		venus_muted_frames += taken;
+	}
+	if (venus_physical_route) {
+		venus_guard_below = hakios_audio_sink_attenuation(venus_output_ceiling, 816);
+	}
 	for (uint32_t i = 0; i < taken; i++) {
-		int16_t left = frames[2 * i], right = frames[2 * i + 1];
+		int16_t left = muted ? 0 : frames[2 * i], right = muted ? 0 : frames[2 * i + 1];
 		uint32_t l = left < 0 ? (uint32_t)-(int32_t)left : (uint32_t)left, r = right < 0 ? (uint32_t)-(int32_t)right : (uint32_t)right;
 
 		ring[2 * ((head + i) % RING_FRAMES)] = left;
@@ -1114,18 +1129,76 @@ period_fill_darwin(unsigned period)
 {
 	int16_t *samples = (int16_t *)(buffer + 4096 * period);
 	uint32_t tail = ring_tail, available = ring_head - tail, n = available < PERIOD_FRAMES ? available : PERIOD_FRAMES;
-	uint32_t kept = cut_off ? 0 : n;
+	uint32_t tone_rem = venus_tone_frames;
+	uint32_t kept;
 
 	OSMemoryBarrier();
-	for (uint32_t i = 0; i < kept; i++) {
-		samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
-		samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
+	if (tone_rem > 0) {
+		uint32_t tone_n = tone_rem < PERIOD_FRAMES ? tone_rem : PERIOD_FRAMES;
+
+		for (uint32_t i = 0; i < tone_n; i++) {
+			int16_t s = (int16_t)(tone[tone_at++ % 48] * 6);
+
+			samples[2 * i] = s;
+			samples[2 * i + 1] = s;
+		}
+		bzero(samples + 2 * tone_n, (PERIOD_FRAMES - tone_n) * 4);
+		venus_tone_frames = tone_rem - tone_n;
+		kept = tone_n;
+		n = 0;
+	} else {
+		if (venus_physical_route && available > 0 && !hakios_audio_sink_muted() &&
+		    !hakios_speaker_cs35_output_audible() && available < RING_FRAMES - 4096u && venus_amp_hold < 30u) {
+			venus_amp_hold++;
+			n = 0;
+		} else {
+			venus_amp_hold = 0;
+			if (!venus_ring_primed) {
+				if (available == 0) {
+					venus_ring_hold = 0;
+					n = 0;
+				} else if (available < 5120u && venus_ring_hold < 3u) {
+					venus_ring_hold++;
+					n = 0;
+				} else {
+					venus_ring_primed = true;
+					venus_ring_hold = 0;
+					venus_ring_empty = 0;
+				}
+			} else if (available == 0) {
+				if (++venus_ring_empty >= 2u) {
+					venus_ring_primed = false;
+					venus_ring_hold = 0;
+				}
+			} else {
+				venus_ring_empty = 0;
+			}
+		}
+		kept = cut_off ? 0 : n;
+		for (uint32_t i = 0; i < kept; i++) {
+			samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
+			samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
+		}
+		bzero(samples + 2 * kept, (PERIOD_FRAMES - kept) * 4);
+		OSMemoryBarrier();
+		ring_tail = tail + n;
+		if (venus_ring_primed && !cut_off && n < PERIOD_FRAMES &&
+		    (n > 0 || (last_sound_us != 0 && now_us() - last_sound_us < 120000u))) {
+			venus_darwin_underflows++;
+		}
 	}
-	bzero(samples + 2 * kept, (PERIOD_FRAMES - kept) * 4);
-	OSMemoryBarrier();
-	ring_tail = tail + n;
 	/* the guard, on every period, silence too: its filter and its averages go on (board/guard.c) */
-	hakios_guard_process(samples, PERIOD_FRAMES);
+	if (venus_digital_route) {
+		for (uint32_t i = 0; i < kept; i++) {
+			venus_nonzero_frames += samples[2 * i] != 0 || samples[2 * i + 1] != 0;
+		}
+		if (venus_physical_route) {
+			hakios_guard_attenuation(venus_guard_below);
+			hakios_guard_process(samples, PERIOD_FRAMES);
+		}
+	} else {
+		hakios_guard_process(samples, PERIOD_FRAMES);
+	}
 	/*
 	 * (and looked at again after it: the amplifiers given up on while this period was in the guard, it may have gone
 	 * through as nothing that reaches the speakers -- HAKIOS_GUARD_SILENT, no limit -- and is not sent)
@@ -1529,12 +1602,40 @@ out:
 	thread_terminate(current_thread());
 }
 
+#include "sound_venus.inc"
+
 void
 hakios_sound_dsp_up(void)
 {
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
+		return;
+	}
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		if (hakios_board()->pins.tlmm == 0 || hakios_board()->smmu.apps == 0) {
+			say("sound: disabled: the SoC file does not say where the pins and the SMMU are\n");
+			level = 0;
+			return;
+		}
+		tlmm.phys = hakios_board()->pins.tlmm;
+		apps_smmu.phys = hakios_board()->smmu.apps;
+		if (level != 4 || venus_system_running || !hakios_adsp_cs35_images(venus_system_images)) {
+			say("sound: Venus CS35L41 playback requires sound=4 and verified CS35 firmware\n");
+			return;
+		}
+		PE_parse_boot_argn("sound_venus_secs", &venus_playback_secs, sizeof(venus_playback_secs));
+		venus_physical_route = false;
+		pause_ms = 0;
+		stopping = false;
+		venus_digital_route = true;
+		venus_system_running = true;
+		if (kernel_thread_start(venus_system_thread, NULL, &thread) != KERN_SUCCESS) {
+			venus_system_running = false;
+			say("sound: no Venus playback thread\n");
+			return;
+		}
+		thread_deallocate(thread);
 		return;
 	}
 	if (!hakios_board_has(HAKIOS_HAS_SPEAKER_AW88261)) {
@@ -1587,6 +1688,18 @@ hakios_sound_dsp_up(void)
 void
 hakios_sound_dsp_down(void)
 {
+	if (venus_digital_route) {
+		stopping = true;
+		hakios_audio_set_sink("nothing", NULL);
+		if (!venus_pcm_running) {
+			hakios_speaker_cs35_digital_cancel();
+		}
+		for (unsigned ms = 0; ms < 10000 && venus_system_running; ms++) {
+			sleep_ms(1);
+		}
+		say("sound: Venus shutdown %s\n", venus_system_running ? "timed out" : "joined");
+		return;
+	}
 	if (running) {
 		take_down();
 	}

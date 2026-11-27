@@ -39,7 +39,8 @@ wdt_pet(void)
 {
 	uint64_t freq = READ_SYSREG(CNTFRQ_EL0);
 
-	if (wdt_armed && READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * freq) {
+	/* Keep feeding the hypervisor watchdog while idle in the loader between sessions. */
+	if (wdt_armed && (running_live == NULL || READ_SYSREG(CNTVCT_EL0) - host_last_cmd < HOST_SILENCE_SECONDS * freq)) {
 		smc_call(VIRT_WDT_PET, 0, 0, NULL, NULL);
 	}
 }

@@ -75,6 +75,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <vm/pmap.h>
 #include <sys/systm.h>
 #include <sys/board/audio.h>
 
@@ -213,6 +214,8 @@ register_write(uint8_t address, uint8_t reg, uint16_t value)
 	bus_give_back();
 	return answered;
 }
+
+#include "speaker_venus.inc"
 
 static const char *
 amplifier_name(uint16_t id)
@@ -1048,6 +1051,14 @@ hakios_speaker_stop(void)
 void
 hakios_speaker_quiesce(void)
 {
+	if (hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		if (venus_digital.owned && tlmm != 0) {
+			leaving = true;
+			venus_digital.cancelled = true;
+			venus_digital_reset_all();
+		}
+		return;
+	}
 	bool any = false, interrupted;
 	struct i2c_gpio as_found;
 

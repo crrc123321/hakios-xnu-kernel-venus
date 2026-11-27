@@ -59,6 +59,9 @@ pac_strip "$OBJ/torch_test"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+$DYN -framework CoreFoundation -framework AudioToolbox -framework AVFoundation -lobjc -o "$OBJ/sound_test" "$RN/../components/audio/sound_test.c"
+pac_strip "$OBJ/sound_test"
+"$LDID" -S "$OBJ/sound_test"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -77,6 +80,7 @@ done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/sound_test" "$T/bin/sound_test"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -143,6 +147,7 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Preferences
 /hakios/lib/libhakios-app.dylib Sileo
+/hakios/lib/libhakios-bluetool.dylib BlueTool
 CONF
 # (libhakios-tweaks: the package manager's tweaks, in Settings, where a tweak's own pane belongs; SpringBoard's
 # library opens it by itself. libhakios-app: what killed Sileo, the prefix's application. As on 16.5.)
@@ -288,6 +293,18 @@ for name in com.apple.imdsmsrecordstore.plist ByHost/com.apple.imdsmsrecordstore
 	rel=mobile/Library/Preferences/$name
 	printf 'f\t600\t501\t501\t/private/var/%s\t/var/%s\n' "$rel" "$rel"
 done >> "$T/etc/var.skel"
+# Default system language: Simplified Chinese (avoids respringing via Settings -> Language, where SpringBoard
+# blocks on chronod cachedExtensionsWithOptions: after com.apple.language.changed).
+mkdir -p "$T/var/preferences"
+python3 - "$T/var/mobile/Library/Preferences/.GlobalPreferences.plist" "$T/var/preferences/.GlobalPreferences.plist" <<'PY'
+import plistlib, sys
+prefs = {'AppleLanguages': ['zh-Hans-CN', 'en'], 'AppleLocale': 'zh_CN'}
+for path in sys.argv[1:]:
+    with open(path, 'wb') as f:
+        plistlib.dump(prefs, f, fmt=plistlib.FMT_BINARY)
+PY
+printf 'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/.GlobalPreferences.plist\t/var/mobile/Library/Preferences/.GlobalPreferences.plist\n' >> "$T/etc/var.skel"
+printf 'f\t644\t0\t0\t/private/var/preferences/.GlobalPreferences.plist\t/var/preferences/.GlobalPreferences.plist\n' >> "$T/etc/var.skel"
 # APPSTORED_NO_MIGRATION=1: appstored says "[Migrate] [Daemon] Migrations needed" at every launch and
 # then "Attempting to load bag"; two of its own Swift jobs then deadlock on one of its own unfair locks
 # (measured: two threads in __os_unfair_lock_lock_slow whose frames land inside appstored itself), and

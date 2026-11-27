@@ -25,10 +25,17 @@ console_attribute(uint64_t attribute)
 }
 
 static void
-console_banner(void)
+console_banner(const char *device_name)
 {
+	static const char16 top_pad[] = {
+		'\r', '\n', '\r', '\n', '\r', '\n', '\r', '\n', '\r', '\n',
+		'\r', '\n', '\r', '\n', '\r', '\n', '\r', '\n', '\r', '\n', 0
+	};
 	if (ST->con_out != NULL && ST->con_out->clear_screen != NULL) {
 		ST->con_out->clear_screen(ST->con_out);
+	}
+	if (ST->con_out != NULL && ST->con_out->output_string != NULL) {
+		ST->con_out->output_string(ST->con_out, top_pad);
 	}
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
 	print("+--------------------------------------------------+\n");
@@ -37,7 +44,7 @@ console_banner(void)
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTCYAN, EFI_TEXT_BLACK));
 	print("+--------------------------------------------------+\n");
 	console_attribute(EFI_TEXT_ATTRIBUTE(EFI_TEXT_LIGHTGRAY, EFI_TEXT_BLACK));
-	print("  Open XNU boot environment  /  POCO X5 Pro\n\n");
+	print("  Open XNU boot environment  /  %s\n\n", device_name != NULL ? device_name : "POCO X5 Pro");
 }
 
 static void

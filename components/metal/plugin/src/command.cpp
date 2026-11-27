@@ -695,8 +695,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
 }
 
 namespace {
-// the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
-constexpr uint32_t kSpCores = 2;
+// SP cores and fibers per SP (freedreno_devices.py)
+constexpr uint32_t kSpCores = a6xx::kNumSpCores;
 constexpr uint32_t kFibersPerSp = 128 * 2 * 16;
 }  // namespace
 

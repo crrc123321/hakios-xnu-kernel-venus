@@ -51,11 +51,11 @@ touch_controller_init(void)
 		} else {
 			hakios_say("touch: this board's FocalTech FT5x06-family touch screen has no driver in this kernel (CONFIG_TOUCH_FT5X06)\n");
 		}
-	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX)) {
+	} else if (hakios_board_has(HAKIOS_HAS_TOUCH_GOODIX) || hakios_board_has(HAKIOS_HAS_TOUCH_ST_FTS)) {
 		if (CONFIG_TOUCH_GOODIX) {
 			hakios_goodix_init();
 		} else {
-			hakios_say("touch: this board's Goodix touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)\n");
+			hakios_say("touch: this board's SPI touch screen has no driver in this kernel (CONFIG_TOUCH_GOODIX)\n");
 		}
 	} else if (PE_parse_boot_argn("touchscreen", &asked, sizeof(asked)) && asked != 0) {
 		/* boot-arg touchscreen=1 asks for the touch screen; read here only to say that this board has none */

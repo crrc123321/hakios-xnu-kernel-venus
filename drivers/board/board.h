@@ -65,6 +65,8 @@ enum {
 	                                         * board lists one of the two */
 	HAKIOS_HAS_TOUCH_FT5X06    = 1u << 21,  /* a FocalTech controller of the FT5x06 register family (FT5x06, FT5x46,
 	                                         * FT6x36 ...) on I2C, wired as touch-i2c { } says (board/ft5x06.c) */
+	HAKIOS_HAS_TOUCH_ST_FTS    = 1u << 22,  /* an STMicroelectronics FTS (FTM5) controller on SPI, wired as touch { } says */
+	HAKIOS_HAS_SPEAKER_CS35L41 = 1u << 23,  /* two Cirrus Logic CS35L41 amplifiers on I2C (board/speaker.c, board/sound.c) */
 	HAKIOS_HAS_CPUFREQ_SCMI = 1u << 16,     /* CPU performance queries via SCMI */
 };
 
@@ -140,6 +142,7 @@ struct hakios_board {
 		uint32_t highest_bank_bit;
 		uint32_t gcc_debug_gpucc;       /* the GPU clock controller's place in GCC's debug multiplexer */
 		uint8_t zap_must_authenticate;  /* stop when TrustZone does not confirm the zap shader */
+		uint64_t zap_memory;            /* reserved physical memory for zap shader (0: default 0x8b71a000) */
 		uint8_t speed_count, default_speed;     /* how many of speeds_khz; the one to run at, counted from 1 */
 		uint32_t speeds_khz[5], speed_levels[5];        /* the core clock's steps and their supply levels */
 	} gpu;
@@ -289,6 +292,7 @@ struct hakios_board {
 		uint32_t clocks[3], clock_source, vote_register;
 		uint8_t votes[5], uart_pins[4], uart_function, sw_ctrl;
 		uint16_t enable_ppid;
+		uint16_t enable_gpio;
 		uint8_t supply_count;
 		const char *supplies[8], *rf_clock;
 		uint16_t supply_mv[8];

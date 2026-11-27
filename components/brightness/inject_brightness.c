@@ -79,6 +79,12 @@ number_of(CFTypeRef value, double *out)
 	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
 		return CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, out);
 	}
+	if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		CFTypeRef b = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("Brightness"));
+		if (b != NULL && CFGetTypeID(b) == CFNumberGetTypeID()) {
+			return CFNumberGetValue((CFNumberRef)b, kCFNumberDoubleType, out);
+		}
+	}
 	return false;
 }
 

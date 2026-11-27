@@ -49,11 +49,40 @@ _Static_assert(sizeof(struct hakios_audio_volume) == 8, "the volume is 8 bytes (
 typedef uint32_t (*hakios_audio_sink_t)(const int16_t *frames, uint32_t count);
 
 void hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink);
+bool hakios_audio_sink_muted(void);
+uint32_t hakios_audio_sink_attenuation(uint32_t minimum, uint32_t maximum);
 /* The volume Darwin has set last (HAKIOS_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 void hakios_audio_init(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
+
+struct hakios_cs35_region {
+	const uint8_t *data;
+	uint32_t reg, length;
+};
+struct hakios_cs35_image {
+	unsigned count;
+	struct hakios_cs35_region regions[8];
+};
+struct hakios_cs35_live_pcm {
+	bool (*transfer)(void *context, uint8_t address, uint32_t state_reg);
+	void *context;
+};
+bool hakios_adsp_cs35_images(struct hakios_cs35_image *images);
+bool hakios_speaker_cs35_digital_open(const struct hakios_cs35_image *images);
+bool hakios_speaker_cs35_digital_running(bool run);
+bool hakios_speaker_cs35_digital_safe(void);
+bool hakios_speaker_cs35_digital_close(void);
+void hakios_speaker_cs35_digital_cancel(void);
+bool hakios_speaker_cs35_output_selected(void);
+bool hakios_speaker_cs35_output_start(void);
+void hakios_speaker_cs35_output_request(bool active, uint32_t extra, bool muted);
+bool hakios_speaker_cs35_output_status(bool *alive);
+bool hakios_speaker_cs35_output_audible(void);
+void hakios_speaker_cs35_output_stop(void);
+bool hakios_speaker_cs35_live_safe(uint8_t address, uint32_t state_reg);
+bool hakios_speaker_cs35_clock_probe(const struct hakios_cs35_image *images, const struct hakios_cs35_live_pcm *live);
 void hakios_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (bsd/dev/board/haptic.c) */
 void hakios_haptic_quiesce(void);      /* its chip back into reset: at the run's end and on a panic's way out */
 void hakios_haptic_pretend(uint32_t peak); /* a test's stand-in for Darwin's waveform: as if a write of this loudness came */

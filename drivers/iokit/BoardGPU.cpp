@@ -1975,3 +1975,261 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	}
 	return ret;
 }
+
+/*
+ * Adreno A660 CP_BLIT (2D bilinear scale) for MiniIOMobileFramebuffer:
+ * scales a single full-screen BGRA8888 MiniIOSurface into the active 1440x3200
+ * CB4 flip buffer, then MiniIOMobileFramebuffer flips DPU VIG0+VIG1 to it.
+ */
+static inline uint32_t
+pm4_odd_parity(uint32_t v)
+{
+	v ^= v >> 16;
+	v ^= v >> 8;
+	v ^= v >> 4;
+	v ^= v >> 2;
+	v ^= v >> 1;
+	return (v & 1) ^ 1;
+}
+
+static inline uint32_t
+pm4_pkt4(uint32_t reg, uint32_t n)
+{
+	return (4u << 28) | n | (pm4_odd_parity(n) << 7) | (reg << 8) | (pm4_odd_parity(reg) << 27);
+}
+
+static inline uint32_t
+pm4_pkt7(uint32_t op, uint32_t n)
+{
+	return (7u << 28) | n | (pm4_odd_parity(n) << 15) | (op << 16) | (pm4_odd_parity(op) << 23);
+}
+
+static struct {
+	bool ready;
+	bool failed;
+	IOBufferMemoryDescriptor * ibDesc;
+	IOBufferMemoryDescriptor * scratchDesc;
+	uint32_t * ibCPU;
+	uint64_t ibVA;
+	uint64_t scratchVA;
+	IOMemoryDescriptor * dstDesc[2];
+	uint64_t dstVA[2];
+	uint64_t dstSize;
+	struct {
+		IOMemoryDescriptor * desc;
+		uint32_t offset;
+		uint32_t bytes;
+		uint64_t va;
+		uint64_t mappedSize;
+		uint64_t lastUse;
+	} src[4];
+	uint64_t tick;
+} gBlit;
+
+static bool
+blitMapDesc(IOMemoryDescriptor * desc, uint32_t offset, uint32_t bytes, uint64_t va, bool readOnly)
+{
+	uint64_t mapped = 0;
+
+	while (mapped < bytes) {
+		addr64_t segLen = 0;
+		addr64_t pa = desc->getPhysicalSegment((IOByteCount) offset + (IOByteCount) mapped, &segLen, kIOMemoryMapperNone);
+		if (pa == 0 || segLen < 4096) {
+			return false;
+		}
+		uint64_t chunk = segLen & ~4095ULL;
+		if (chunk > bytes - mapped) {
+			chunk = round_page_64(bytes - mapped);
+		}
+		for (uint64_t sub = 0; sub < chunk; sub += 4096) {
+			if (!hakios_gpu_map(va + mapped + sub, pa + sub, readOnly)) {
+				return false;
+			}
+		}
+		mapped += chunk;
+	}
+	hakios_gpu_mapped();
+	return true;
+}
+
+extern "C" bool
+hakios_gpu_scale_blit(IOMemoryDescriptor * srcDesc, uint32_t srcOffset, uint32_t srcW, uint32_t srcH, uint32_t srcPitch,
+    IOMemoryDescriptor * dst0, IOMemoryDescriptor * dst1, unsigned dstIdx, uint32_t dstW, uint32_t dstH, uint32_t dstPitch, bool filter)
+{
+	if (gGPULock == NULL || srcDesc == NULL || dst0 == NULL || dst1 == NULL || dstIdx > 1) {
+		return false;
+	}
+	if ((srcOffset & 0xfff) != 0 || (srcPitch & 63) != 0 || (dstPitch & 63) != 0) {
+		return false;
+	}
+	uint32_t srcBytes = (uint32_t) round_page_64((uint64_t) srcH * srcPitch);
+	uint64_t dstBytes = round_page_64((uint64_t) dstH * dstPitch);
+	if (srcBytes > (8u << 20)) {
+		return false;
+	}
+
+	IOLockLock(gGPULock);
+	if (gBlit.failed || !hakios_gpu_ready()) {
+		IOLockUnlock(gGPULock);
+		return false;
+	}
+	if (!gBlit.ready) {
+		gBlit.ibDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, PAGE_SIZE, PAGE_SIZE);
+		gBlit.scratchDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, PAGE_SIZE, PAGE_SIZE);
+		if (gBlit.ibDesc == NULL || gBlit.scratchDesc == NULL) {
+			gBlit.failed = true;
+			IOLockUnlock(gGPULock);
+			return false;
+		}
+		gBlit.ibCPU = (uint32_t *) gBlit.ibDesc->getBytesNoCopy();
+		gBlit.ibVA = hakios_gpu_address(PAGE_SIZE);
+		gBlit.scratchVA = hakios_gpu_address(PAGE_SIZE);
+		gBlit.dstVA[0] = hakios_gpu_address(dstBytes);
+		gBlit.dstVA[1] = hakios_gpu_address(dstBytes);
+		if (gBlit.ibCPU == NULL || !gBlit.ibVA || !gBlit.scratchVA || !gBlit.dstVA[0] || !gBlit.dstVA[1] ||
+		    !blitMapDesc(gBlit.ibDesc, 0, PAGE_SIZE, gBlit.ibVA, true) ||
+		    !blitMapDesc(gBlit.scratchDesc, 0, PAGE_SIZE, gBlit.scratchVA, false) ||
+		    !blitMapDesc(dst0, 0, (uint32_t) dstBytes, gBlit.dstVA[0], false) ||
+		    !blitMapDesc(dst1, 0, (uint32_t) dstBytes, gBlit.dstVA[1], false)) {
+			IOLog("HakiosGPU: gBlit init failed (ibVA=%#llx scratchVA=%#llx dst0=%#llx dst1=%#llx)\n",
+			    gBlit.ibVA, gBlit.scratchVA, gBlit.dstVA[0], gBlit.dstVA[1]);
+			gBlit.failed = true;
+			IOLockUnlock(gGPULock);
+			return false;
+		}
+		gBlit.dstDesc[0] = dst0;
+		gBlit.dstDesc[1] = dst1;
+		gBlit.dstSize = dstBytes;
+		gBlit.ready = true;
+		IOLog("HakiosGPU: 2D CP_BLIT scaler ready (src=%ux%u pitch=%u off=%u -> dst=%ux%u pitch=%u, dst0=%#llx dst1=%#llx)\n",
+		    srcW, srcH, srcPitch, srcOffset, dstW, dstH, dstPitch, gBlit.dstVA[0], gBlit.dstVA[1]);
+	}
+	if (gBlit.dstDesc[dstIdx] != (dstIdx == 0 ? dst0 : dst1) || gBlit.dstSize != dstBytes) {
+		IOLockUnlock(gGPULock);
+		return false;
+	}
+
+	gBlit.tick++;
+	int slot = -1;
+	int oldest = 0;
+	for (int i = 0; i < 4; i++) {
+		if (gBlit.src[i].desc == srcDesc && gBlit.src[i].offset == srcOffset && gBlit.src[i].bytes == srcBytes) {
+			slot = i;
+			break;
+		}
+		if (gBlit.src[i].desc == NULL) {
+			oldest = i;
+		} else if (gBlit.src[oldest].desc != NULL && gBlit.src[i].lastUse < gBlit.src[oldest].lastUse) {
+			oldest = i;
+		}
+	}
+	if (slot < 0) {
+		slot = oldest;
+		if (gBlit.src[slot].desc != NULL) {
+			hakios_gpu_unmap(gBlit.src[slot].va, gBlit.src[slot].mappedSize);
+			hakios_gpu_address_free(gBlit.src[slot].va, gBlit.src[slot].mappedSize);
+			gBlit.src[slot].desc->release();
+			gBlit.src[slot].desc = NULL;
+		}
+		uint64_t va = hakios_gpu_address(srcBytes);
+		if (!va || !blitMapDesc(srcDesc, srcOffset, srcBytes, va, true)) {
+			if (va) {
+				hakios_gpu_unmap(va, srcBytes);
+				hakios_gpu_address_free(va, srcBytes);
+			}
+			IOLockUnlock(gGPULock);
+			return false;
+		}
+		srcDesc->retain();
+		gBlit.src[slot].desc = srcDesc;
+		gBlit.src[slot].offset = srcOffset;
+		gBlit.src[slot].bytes = srcBytes;
+		gBlit.src[slot].va = va;
+		gBlit.src[slot].mappedSize = srcBytes;
+	}
+	gBlit.src[slot].lastUse = gBlit.tick;
+
+	uint64_t srcVA = gBlit.src[slot].va;
+	uint64_t dstVA = gBlit.dstVA[dstIdx];
+	uint32_t * p = gBlit.ibCPU;
+	uint32_t n = 0;
+
+	/* CP_SET_MARKER(12 = 2D blit) */
+	p[n++] = pm4_pkt7(0x65 /* CP_SET_MARKER */, 1);
+	p[n++] = 12;
+	/* RB_CCU_CNTL = 0x10000004 */
+	p[n++] = pm4_pkt4(0x8e07, 1);
+	p[n++] = 0x10000004;
+	/* RB_2D_UNKNOWN_8C01 = 0, RB_2D_BLIT_CNTL */
+	p[n++] = pm4_pkt4(0x8c00, 2);
+	p[n++] = 0x10f03000u; /* rb2dBlitCntlCopy(FMT6_8_8_8_8_UNORM=48, R2D_UNORM8=16) */
+	p[n++] = 0;
+	/* GRAS_2D_BLIT_CNTL .. GRAS_2D_DST_BR (0x8400 .. 0x8406, 7 regs) */
+	p[n++] = pm4_pkt4(0x8400, 7);
+	p[n++] = 0x10f03000u;
+	p[n++] = 0;
+	p[n++] = (srcW - 1) << 8;
+	p[n++] = 0;
+	p[n++] = (srcH - 1) << 8;
+	p[n++] = 0;
+	p[n++] = (dstW - 1) | ((dstH - 1) << 16);
+	/* SP_2D_DST_FORMAT (0xacc0) */
+	p[n++] = pm4_pkt4(0xacc0, 1);
+	p[n++] = 1u | (48u << 3) | (0xfu << 12);
+	/* SP_PS_2D_SRC_INFO .. PITCH (0xb4c0 .. 0xb4c4, 5 regs) */
+	p[n++] = pm4_pkt4(0xb4c0, 5);
+	p[n++] = 48u | (filter ? 0x00010000u : 0u) | 0x00100000u | 0x00400000u;
+	p[n++] = srcW | (srcH << 15);
+	p[n++] = (uint32_t) srcVA;
+	p[n++] = (uint32_t) (srcVA >> 32);
+	p[n++] = (srcPitch >> 6) << 9;
+	/* SP_PS_2D_SRC_FLAGS (0xb4ca .. 0xb4cc, 3 regs) */
+	p[n++] = pm4_pkt4(0xb4ca, 3);
+	p[n++] = 0;
+	p[n++] = 0;
+	p[n++] = 0;
+	/* RB_2D_DST_INFO .. PITCH (0x8c17 .. 0x8c1a, 4 regs) */
+	p[n++] = pm4_pkt4(0x8c17, 4);
+	p[n++] = 48u;
+	p[n++] = (uint32_t) dstVA;
+	p[n++] = (uint32_t) (dstVA >> 32);
+	p[n++] = dstPitch >> 6;
+	/* RB_2D_DST_FLAGS (0x8c20 .. 0x8c22, 3 regs) */
+	p[n++] = pm4_pkt4(0x8c20, 3);
+	p[n++] = 0;
+	p[n++] = 0;
+	p[n++] = 0;
+	/* CP_WAIT_FOR_IDLE + CP_BLIT(3 = scale) */
+	p[n++] = pm4_pkt7(0x26 /* CP_WAIT_FOR_IDLE */, 0);
+	p[n++] = pm4_pkt7(0x2c /* CP_BLIT */, 1);
+	p[n++] = 3;
+	/* PC_CCU_FLUSH_COLOR_TS (0x1d) + PC_CCU_CACHE_FLUSH_TS (0x04) */
+	p[n++] = pm4_pkt7(0x46 /* CP_EVENT_WRITE */, 4);
+	p[n++] = 0x1d;
+	p[n++] = (uint32_t) (gBlit.scratchVA + 32);
+	p[n++] = (uint32_t) ((gBlit.scratchVA + 32) >> 32);
+	p[n++] = 0x0c0c0c0c;
+	p[n++] = pm4_pkt7(0x46 /* CP_EVENT_WRITE */, 4);
+	p[n++] = 0x04;
+	p[n++] = (uint32_t) (gBlit.scratchVA + 16);
+	p[n++] = (uint32_t) ((gBlit.scratchVA + 16) >> 32);
+	p[n++] = 0x0d0e0d0e;
+	p[n++] = pm4_pkt7(0x26 /* CP_WAIT_FOR_IDLE */, 0);
+
+	hakios_gpu_to_memory(gBlit.ibCPU, n * 4);
+	uint32_t fence = hakios_gpu_submit(&gBlit.ibVA, &n, 1);
+	IOLockUnlock(gGPULock);
+	if (fence == 0) {
+		return false;
+	}
+	for (unsigned w = 0; w < 250; w++) {
+		IOLockLock(gGPULock);
+		bool done = hakios_gpu_done(fence);
+		IOLockUnlock(gGPULock);
+		if (done) {
+			return true;
+		}
+		IODelay(200);
+	}
+	return false;
+}

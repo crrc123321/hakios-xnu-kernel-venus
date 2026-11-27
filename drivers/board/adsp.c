@@ -82,6 +82,7 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <libkern/crypto/sha2.h>
 #include <os/atomic_private.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -890,6 +891,97 @@ image_file(const char *name, uint64_t *size, bool *owned)
 	return NULL;
 }
 
+static const struct {
+	const char *name;
+	const char *amps;
+	uint32_t size;
+	uint8_t digest[SHA256_DIGEST_LENGTH];
+	unsigned region_count;
+	struct {
+		uint32_t offset, reg, length;
+	} regions[6];
+} venus_cs35_firmware[] = {
+	{ "cs35l41-dsp1-spk-prot-revb2.wmfw", "0x40/0x42", 33220, {
+			0x8a, 0x1f, 0xe1, 0x87, 0x13, 0x26, 0x81, 0xd9,
+			0x5e, 0xfd, 0xb3, 0xc3, 0x97, 0xf8, 0x0f, 0x25,
+			0x27, 0x83, 0xa9, 0x66, 0x2c, 0x9f, 0xf5, 0x0b,
+			0x98, 0x74, 0x56, 0x39, 0x56, 0xc0, 0x83, 0xa7,
+		}, 6, {
+			{ 0x64, 0x02000000, 60 },
+			{ 0xa8, 0x02000084, 2628 },
+			{ 0xaf4, 0x02000c3c, 432 },
+			{ 0xcac, 0x02002ca0, 372 },
+			{ 0xe28, 0x02c00000, 6132 },
+			{ 0x2624, 0x03800000, 20420 },
+		} },
+	{ "cs35l41-dsp1-spk-prot-revb2.bin", "0x40", 4172, {
+			0x1f, 0x34, 0xcd, 0x33, 0xee, 0x70, 0x6e, 0x94,
+			0xd2, 0xbf, 0x5c, 0xb3, 0x55, 0x92, 0x77, 0x2b,
+			0x4d, 0xde, 0xfc, 0x84, 0xaa, 0xd5, 0xa5, 0x32,
+			0x91, 0xfe, 0x10, 0x90, 0x85, 0x7f, 0xcb, 0x71,
+		}, 2, {
+			{ 0x88, 0x02c0015c, 3588 },
+			{ 0xea0, 0x03401480, 8 },
+		} },
+	{ "cs35l41-dsp1-spk-prot-RCV-revb2.bin", "0x42", 4236, {
+			0x1d, 0xdc, 0x9c, 0x21, 0x0f, 0x4f, 0x10, 0x1e,
+			0x3a, 0xa3, 0x0a, 0xc1, 0x72, 0x2f, 0xcd, 0xf9,
+			0x16, 0x47, 0x4f, 0xff, 0x8e, 0x23, 0xc2, 0x24,
+			0xe3, 0x59, 0xb9, 0xed, 0xab, 0x89, 0x51, 0x04,
+		}, 2, {
+			{ 0x88, 0x02c0015c, 3648 },
+			{ 0xedc, 0x034014d0, 8 },
+		} },
+};
+
+bool
+hakios_adsp_cs35_images(struct hakios_cs35_image *images)
+{
+	if (images == NULL || !hakios_board_has(HAKIOS_HAS_SPEAKER_CS35L41)) {
+		return false;
+	}
+	for (unsigned i = 0; i < sizeof(venus_cs35_firmware) / sizeof(venus_cs35_firmware[0]); i++) {
+		const typeof(venus_cs35_firmware[0]) *file = &venus_cs35_firmware[i];
+		uint64_t size = 0;
+		const uint8_t *data = hakios_image_file("fw", file->name, &size, NULL);
+		uint8_t digest[SHA256_DIGEST_LENGTH];
+		SHA256_CTX ctx;
+
+		if (data == NULL || size != file->size) {
+			printf("venus cs35: missing or wrong size: %s\n", file->name);
+			return false;
+		}
+		SHA256_Init(&ctx);
+		SHA256_Update(&ctx, data, file->size);
+		SHA256_Final(digest, &ctx);
+		if (memcmp(digest, file->digest, sizeof(digest)) != 0) {
+			printf("venus cs35: SHA-256 mismatch: %s\n", file->name);
+			return false;
+		}
+		for (unsigned j = 0; j < file->region_count; j++) {
+			const typeof(file->regions[0]) *region = &file->regions[j];
+
+			if (region->offset > size || region->length > size - region->offset) {
+				printf("venus cs35: region %u out of bounds: %s\n", j, file->name);
+				return false;
+			}
+			for (unsigned amp = 0; amp < 2; amp++) {
+				if (i != 0 && i != amp + 1) {
+					continue;
+				}
+				struct hakios_cs35_image *image = &images[amp];
+				if (image->count == sizeof(image->regions) / sizeof(image->regions[0])) {
+					return false;
+				}
+				image->regions[image->count++] = (struct hakios_cs35_region){
+					.data = data + region->offset, .reg = region->reg, .length = region->length,
+				};
+			}
+		}
+	}
+	return true;
+}
+
 #include "mdt.h"                    /* the header file and its segments, checked */
 #define MAX_SEGMENTS            48
 
@@ -933,7 +1025,8 @@ step_firmware(void)
 	struct elf_segment segment;
 	const uint8_t *header;
 	uint64_t size = 0, files = 0;
-	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+	uint32_t count, hashes = 0, lowest = ~0u, highest = 0, load_base = ADSP_MEMORY;
+	bool relocatable = false;
 
 	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
 	image_forget();
@@ -950,25 +1043,45 @@ step_firmware(void)
 		goto fail;
 	}
 	for (uint32_t i = 0; i < count; i++) {
+		mdt_segment(header, i, &segment);
+		if (!mdt_loaded(&segment)) {
+			continue;
+		}
+		if (segment.flags & (1u << 27)) {
+			relocatable = true;
+			if (segment.paddr < lowest) {
+				lowest = segment.paddr;
+			}
+		}
+	}
+	if (relocatable) {
+		load_base = lowest;
+		lowest = ~0u;
+	}
+	for (uint32_t i = 0; i < count; i++) {
 		char name[16];
 
 		mdt_segment(header, i, &segment);
 		if (!mdt_loaded(&segment)) {
 			continue;
 		}
-		if (!mdt_within(&segment, ADSP_MEMORY, ADSP_MEMORY_SIZE)) {
+		if (relocatable && !(segment.flags & (1u << 27))) {
+			printf("adsp: %u: segment %u is not relocatable in a relocatable image\n", step, i);
+			goto fail;
+		}
+		if (!mdt_within(&segment, load_base, ADSP_MEMORY_SIZE)) {
 			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
 			    segment.memory_size);
 			goto fail;
 		}
 		for (uint32_t j = 0; j < image.segments; j++) {
-			if (!mdt_apart(segment.paddr - ADSP_MEMORY, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
+			if (!mdt_apart(segment.paddr - load_base, segment.memory_size, image.segment[j].at, image.segment[j].memory_size)) {
 				printf("adsp: %u: segment %u (%#x, %#x bytes) is loaded over one before it\n", step, i, segment.paddr,
 				    segment.memory_size);
 				goto fail;
 			}
 		}
-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
+		image.segment[image.segments].at = segment.paddr - load_base;
 		image.segment[image.segments].file_size = segment.file_size;
 		image.segment[image.segments].memory_size = segment.memory_size;
 		image.segment[image.segments].file = NULL;
@@ -994,17 +1107,17 @@ step_firmware(void)
 		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
 		image.segments++;
 	}
-	if (image.segments == 0 || lowest != ADSP_MEMORY || !mdt_header_whole(header, count, size, &hashes)) {
+	if (image.segments == 0 || lowest != load_base || !mdt_header_whole(header, count, size, &hashes)) {
 		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
 		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
 		goto fail;
 	}
 	image.header = header;
 	image.header_size = size;
-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
+	image.size = ((highest + 0xfff) & ~0xfffu) - load_base;
 	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
-	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
-	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
+	    "bytes of the DSP's %#x from %#x (ELF base %#x)\n", step, from_root ? "from /fw on the root" : "from the small image",
+	    size, hashes, image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY, load_base);
 	return true;
 fail:
 	image_forget();
@@ -1253,42 +1366,60 @@ segment_word(unsigned s, uint32_t at)
 static bool
 step_image(void)
 {
-	volatile uint64_t *dsp_memory;
+	const uint32_t window = 4u << 20;
 	uint64_t written = 0, cleared = 0, wrong = 0;
 
 	if (image.segments == 0) {
 		return false;
 	}
-	announce("put the image's segments into the audio DSP's memory (memory of nobody's until TrustZone starts the DSP), "
-	    "with zeroes where a segment is longer than its file, and read them back");
-	dsp_memory = (volatile uint64_t *)ml_io_map_unmappable(ADSP_MEMORY, ADSP_MEMORY_SIZE, VM_WIMG_WCOMB);
-	snprintf(last_write, sizeof(last_write), "step %u wrote the image at %#x", step, ADSP_MEMORY);
 	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *to = dsp_memory + image.segment[s].at / 8;
-
 		if ((image.segment[s].at | image.segment[s].memory_size) & 7) {
 			printf("adsp: %u: a segment that does not begin and end at a multiple of eight bytes: not written\n", step);
-			ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
 			return false;
-		}
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			to[i / 8] = segment_word(s, i);
 		}
 		written += image.segment[s].file_size;
 		cleared += image.segment[s].memory_size - image.segment[s].file_size;
 	}
-	hakios_barrier();
-	for (unsigned s = 0; s < image.segments; s++) {
-		volatile uint64_t *from = dsp_memory + image.segment[s].at / 8;
+	announce("put the image's segments into the audio DSP's memory in 4 MiB windows (memory of nobody's until TrustZone starts the DSP), "
+	    "with zeroes where a segment is longer than its file, and read them back");
+	for (uint32_t offset = 0; offset < image.size; offset += window) {
+		uint32_t length = image.size - offset < window ? image.size - offset : window;
+		vm_offset_t mapping = ml_io_map_unmappable(ADSP_MEMORY + offset, length, VM_WIMG_WCOMB);
+		volatile uint64_t *words = (volatile uint64_t *)mapping;
 
-		for (uint32_t i = 0; i < image.segment[s].memory_size; i += 8) {
-			wrong += from[i / 8] != segment_word(s, i);
+		if (mapping == 0) {
+			printf("adsp: %u: cannot map image window at %#x\n", step, ADSP_MEMORY + offset);
+			return false;
 		}
+		snprintf(last_write, sizeof(last_write), "step %u wrote the image window at %#x", step, ADSP_MEMORY + offset);
+		for (unsigned s = 0; s < image.segments; s++) {
+			uint32_t first = image.segment[s].at > offset ? image.segment[s].at : offset;
+			uint32_t end = image.segment[s].at + image.segment[s].memory_size;
+
+			if (end > offset + length) {
+				end = offset + length;
+			}
+			for (uint32_t at = first; at < end; at += 8) {
+				words[(at - offset) / 8] = segment_word(s, at - image.segment[s].at);
+			}
+		}
+		hakios_barrier();
+		for (unsigned s = 0; s < image.segments; s++) {
+			uint32_t first = image.segment[s].at > offset ? image.segment[s].at : offset;
+			uint32_t end = image.segment[s].at + image.segment[s].memory_size;
+
+			if (end > offset + length) {
+				end = offset + length;
+			}
+			for (uint32_t at = first; at < end; at += 8) {
+				wrong += words[(at - offset) / 8] != segment_word(s, at - image.segment[s].at);
+			}
+		}
+		hakios_barrier();
+		ml_io_unmap(mapping, length);
 	}
 	printf("adsp: %u: %u segments, %llu bytes written and %llu cleared; read back, %llu words of eight bytes differ\n", step,
 	    image.segments, written, cleared, wrong);
-	hakios_barrier();
-	ml_io_unmap((vm_offset_t)dsp_memory, ADSP_MEMORY_SIZE);
 	image_written = wrong == 0;
 	image_forget();                         /* (it is in the DSP's memory now: what was read of the root, given back) */
 	return image_written;

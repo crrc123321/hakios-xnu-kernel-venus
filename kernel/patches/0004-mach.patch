@@ -218,6 +218,22 @@ diff --git a/osfmk/ipc/mach_port.c b/osfmk/ipc/mach_port.c
  	/* Port is locked and active */
  	service_port_sblabel = label.iol_service->ispl_sblabel;
  	if (service_port_sblabel) {
+diff --git a/osfmk/kern/clock.c b/osfmk/kern/clock.c
+--- a/osfmk/kern/clock.c
++++ b/osfmk/kern/clock.c
+@@ -1530,8 +1530,12 @@ mach_wait_until_trap(
+ 	struct mach_wait_until_trap_args        *args)
+ {
+ 	uint64_t                deadline = args->deadline;
++	uint64_t                base = current_thread()->rt_audio_base;
+ 	wait_result_t   wresult;
+ 
++	if (__improbable(base != 0 && deadline > base)) {
++		deadline = base + ((deadline - base) * 4ull) / 5ull;
++	}
+ 
+ 	wresult = assert_wait_deadline_with_leeway((event_t)mach_wait_until_trap, THREAD_ABORTSAFE,
+ 	    TIMEOUT_URGENCY_USER_NORMAL, deadline, 0);
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
@@ -445,6 +461,21 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  				/* secondary can only run realtime thread */
  				if (select_outcome == IDLE_NONE) {
  					select_outcome = IDLE_SMT_PAIR_REALTIME;
+diff --git a/osfmk/kern/sched_rt.c b/osfmk/kern/sched_rt.c
+--- a/osfmk/kern/sched_rt.c
++++ b/osfmk/kern/sched_rt.c
+@@ -86,9 +86,9 @@ sched_realtime_timebase_init(void)
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	min_rt_quantum = (uint32_t)abstime;
+ 
+-	/* maximum rt computation (50 ms) */
++	/* maximum rt computation (100 ms; covers CoreAudio's 24 MHz 50 ms quantum at 19.2 MHz) */
+ 	clock_interval_to_absolutetime_interval(
+-		50, 1000 * NSEC_PER_USEC, &abstime);
++		100, 1000 * NSEC_PER_USEC, &abstime);
+ 	assert((abstime >> 32) == 0 && (uint32_t)abstime != 0);
+ 	max_rt_quantum = (uint32_t)abstime;
+ 
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
@@ -524,10 +555,36 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 -
  	bsd_scale_setup(scale);
  }
+diff --git a/osfmk/kern/task_policy.c b/osfmk/kern/task_policy.c
+--- a/osfmk/kern/task_policy.c
++++ b/osfmk/kern/task_policy.c
+@@ -2966,8 +2966,12 @@ task_set_cpuusage(task_t task, uint8_t percentage, uint64_t interval, uint64_t d
+ 				}
+ #endif
+ 
+-				printf("process %s[%d] denied attempt to escape CPU monitor"
+-				    " (missing required entitlement).\n", procname, pid);
++				static uint32_t cpumon_warn_count = 0;
++				if (cpumon_warn_count < 3) {
++					cpumon_warn_count++;
++					printf("process %s[%d] denied attempt to escape CPU monitor"
++					    " (missing required entitlement).\n", procname, pid);
++				}
+ 			}
+ 
+ 			/* configure the limit values */
 diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
 --- a/osfmk/kern/thread.c
 +++ b/osfmk/kern/thread.c
-@@ -3088,6 +3088,26 @@ thread_get_tag(thread_t th)
+@@ -1469,6 +1469,7 @@ thread_create_internal(
+ 
+ 	/* Set the thread's scheduling parameters */
+ 	new_thread->sched_mode = SCHED(initial_thread_sched_mode)(parent_task);
++	new_thread->rt_audio_base = 0;
+ 	new_thread->max_priority = parent_task->max_priority;
+ 	new_thread->task_priority = parent_task->priority;
+ 
+@@ -3088,6 +3089,26 @@ thread_get_tag(thread_t th)
  	return thread_get_tag_internal(th);
  }
  
@@ -554,6 +611,61 @@ diff --git a/osfmk/kern/thread.c b/osfmk/kern/thread.c
  uint64_t
  thread_last_run_time(thread_t th)
  {
+diff --git a/osfmk/kern/thread.h b/osfmk/kern/thread.h
+--- a/osfmk/kern/thread.h
++++ b/osfmk/kern/thread.h
+@@ -628,6 +628,7 @@ struct thread {
+ 		uint8_t             priority_offset;   /* base_pri = BASEPRI_RTQUEUES + priority_offset */
+ 		uint64_t            deadline;
+ 	}                       realtime;
++	uint64_t                rt_audio_base;          /* virtual 24 MHz origin for audiomxd RT IO thread */
+ 
+ 	uint64_t                last_run_time;          /* time when thread was switched away from */
+ 	uint64_t                last_made_runnable_time;        /* time when thread was unblocked or preempted */
+diff --git a/osfmk/kern/thread_policy.c b/osfmk/kern/thread_policy.c
+--- a/osfmk/kern/thread_policy.c
++++ b/osfmk/kern/thread_policy.c
+@@ -404,6 +404,20 @@ thread_policy_set_internal(
+ 
+ 		info = (thread_time_constraint_with_priority_policy_t)policy_info;
+ 
++#ifdef MACH_BSD
++		bool is_audiomxd = false;
++		{
++			void *bsd_p = get_bsdtask_info(get_threadtask(thread));
++			const char *pname = bsd_p != NULL ? proc_name_address(bsd_p) : NULL;
++			if (pname != NULL && strcmp(pname, "audiomxd") == 0) {
++				is_audiomxd = true;
++				/* AMCP computes RT ticks at 24 MHz (5/4 of 19.2 MHz CNTVCT). */
++				info->period = (uint32_t)(((uint64_t)info->period * 4u) / 5u);
++				info->computation = (uint32_t)(((uint64_t)info->computation * 4u) / 5u);
++				info->constraint = (uint32_t)(((uint64_t)info->constraint * 4u) / 5u);
++			}
++		}
++#endif /* MACH_BSD */
+ 
+ 		if (info->constraint < info->computation ||
+ 		    info->computation > max_rt_quantum ||
+@@ -429,6 +443,19 @@ thread_policy_set_internal(
+ 		spl_t s = splsched();
+ 		thread_lock(thread);
+ 
++#ifdef MACH_BSD
++		if (is_audiomxd && thread->rt_audio_base == 0) {
++			thread->rt_audio_base = mach_absolute_time();
++#if defined(__arm64__)
++			if (thread == current_thread()) {
++				uint64_t cntkctl = __builtin_arm_rsr64("CNTKCTL_EL1");
++				__builtin_arm_wsr64("CNTKCTL_EL1", cntkctl & ~2ull);
++				__builtin_arm_isb(ISB_SY);
++			}
++#endif
++		}
++#endif /* MACH_BSD */
++
+ 		thread->realtime.period          = info->period;
+ 		thread->realtime.computation     = info->computation;
+ 		thread->realtime.constraint      = info->constraint;
 diff --git a/osfmk/kern/work_interval.c b/osfmk/kern/work_interval.c
 --- a/osfmk/kern/work_interval.c
 +++ b/osfmk/kern/work_interval.c

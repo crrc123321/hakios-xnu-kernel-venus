@@ -10,6 +10,7 @@
  */
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include <sys/board/bt.h>
 #include <sys/board/input.h>
@@ -27,7 +28,8 @@
 
 static vm_offset_t se, gcc, tlmm, wrapper, db, rsc_base, enable_read, enable_write;
 static bool returning, enable_changed, uart_changed, pins_changed, rcg_changed;
-static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5];
+static uint32_t added_votes, rail[8], rf_clock, saved_rcg[5], saved_pins[5], chip_soc_id;
+static uint16_t chip_rom_ver;
 static unsigned rails_added;
 static bool rf_added;
 #define W (&hakios_board()->bluetooth)
@@ -106,6 +108,9 @@ resources(void)
 	}
 	for (unsigned i = 0; i <= W->supply_count; i++) {
 		const char *name = i == W->supply_count ? W->rf_clock : W->supplies[i];
+		if (!name || !name[0]) {
+			continue;
+		}
 		uint32_t address = hakios_cmd_db_address(header, hakios_board()->rpmh.cmd_db_size, name);
 
 		hakios_say("bt-uart: resource %s at %#x\n", name, address);
@@ -122,12 +127,18 @@ resources(void)
 	return true;
 }
 
+static bool
+bt_clock_ready(unsigned idx, uint32_t status)
+{
+	return !(status & (1u << 31)) || (idx < 2 && (status & (1u << 1)));
+}
+
 /* The engine's three clocks running (the halt registers bluetooth { } names: bit 31 is set while a clock is off) */
 static bool
 engine_clocked(void)
 {
 	for (unsigned i = 0; i < 3; i++) {
-		if (rd(gcc + W->clocks[i]) & (1u << 31)) {
+		if (!bt_clock_ready(i, rd(gcc + W->clocks[i]))) {
 			return false;
 		}
 	}
@@ -177,39 +188,43 @@ inspect(void)
 	} else if (!engine_ready()) {
 		return false;
 	}
-	if (!mapped) {
-		hakios_say("bt-uart: unsupported SPMI arbiter version %#x; stopping\n", arb.version);
-		return false;
-	}
-	for (unsigned n = 0; n < arb.channels; n++) {
-		if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, n)) == W->enable_ppid &&
-		    hakios_spmi_channel_owner(&arb, n) == arb.system) {
-			enable_read = hakios_spmi_observer(&arb, n);
-			enable_write = hakios_spmi_map_write(&arb, n);
-			break;
+	if (W->enable_ppid != 0) {
+		if (!mapped) {
+			hakios_say("bt-uart: unsupported SPMI arbiter version %#x; stopping\n", arb.version);
+			return false;
 		}
-	}
-	if (!enable_read || !enable_write) {
-		hakios_say("bt-uart: no owned enable GPIO channel for PPID %#x\n", W->enable_ppid);
-		return false;
-	}
-	for (unsigned i = 0; i < sizeof(regs); i++) {
-		uint8_t value = 0;
-		const char *problem;
+		for (unsigned n = 0; n < arb.channels; n++) {
+			if (SPMI_ID_OF(hakios_spmi_channel_map(&arb, n)) == W->enable_ppid &&
+			    hakios_spmi_channel_owner(&arb, n) == arb.system) {
+				enable_read = hakios_spmi_observer(&arb, n);
+				enable_write = hakios_spmi_map_write(&arb, n);
+				break;
+			}
+		}
+		if (!enable_read || !enable_write) {
+			hakios_say("bt-uart: no owned enable GPIO channel for PPID %#x\n", W->enable_ppid);
+			return false;
+		}
+		for (unsigned i = 0; i < sizeof(regs); i++) {
+			uint8_t value = 0;
+			const char *problem;
 
-		hakios_spmi_lock();
-		problem = hakios_spmi_read(enable_read, regs[i], &value, 1);
-		hakios_spmi_unlock();
-		if (problem) {
-			hakios_say("bt-uart: enable GPIO read: %s\n", problem);
-			return false;
+			hakios_spmi_lock();
+			problem = hakios_spmi_read(enable_read, regs[i], &value, 1);
+			hakios_spmi_unlock();
+			if (problem) {
+				hakios_say("bt-uart: enable GPIO read: %s\n", problem);
+				return false;
+			}
+			hakios_say("bt-uart: enable GPIO reg %#x = %#x\n", regs[i], value);
+			/* Linux pinctrl-spmi-gpio: LV/MV GPIO subtypes 0x10..0x13. */
+			if (i == 0 && (value < 0x10 || value > 0x13)) {
+				hakios_say("bt-uart: enable GPIO is not LV/MV; stopping\n");
+				return false;
+			}
 		}
-		hakios_say("bt-uart: enable GPIO reg %#x = %#x\n", regs[i], value);
-		/* Linux pinctrl-spmi-gpio: LV/MV GPIO subtypes 0x10..0x13. */
-		if (i == 0 && (value < 0x10 || value > 0x13)) {
-			hakios_say("bt-uart: enable GPIO is not LV/MV; stopping\n");
-			return false;
-		}
+	} else {
+		hakios_say("bt-uart: using TLMM enable GPIO %u (cfg=%#x)\n", W->enable_gpio, rd(GPIO_CFG(W->enable_gpio)));
 	}
 	return resources();
 }
@@ -224,27 +239,36 @@ power_on(void)
 		hakios_say("bt-uart: supply %s %u mV on\n", W->supplies[i], W->supply_mv[i]);
 		/* Remember even an unacknowledged request: it may have reached the resource. */
 		rails_added = i + 1;
-		if (!rpmh_write(address, value, W->supplies[i][0] == 'L' ? 3 : 2)) {
+		if (!rpmh_write(address, value, (W->supplies[i][0] == 'L' || W->supplies[i][0] == 'l') ? 3 : 2)) {
 			return false;
 		}
 	}
-	uint32_t address = rf_clock + 4, value = 1;
+	if (rf_clock != 0) {
+		uint32_t address = rf_clock + 4, value = 1;
 
-	rf_added = true;
-	hakios_say("bt-uart: RF clock %s on\n", W->rf_clock);
-	if (!rpmh_write(&address, &value, 1)) {
-		return false;
+		rf_added = true;
+		hakios_say("bt-uart: RF clock %s on\n", W->rf_clock);
+		if (!rpmh_write(&address, &value, 1)) {
+			return false;
+		}
 	}
 	/* Controller power/reset timing from the vendor Bluetooth power sequence. */
 	sleep_ms(5);
 	enable_changed = true;
 	hakios_say("bt-uart: BT_EN low for 10 ms\n");
-	if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
-		return false;
-	}
-	sleep_ms(10);
-	if (!pmic_write(0x44, 0x80)) {
-		return false;
+	if (W->enable_ppid != 0) {
+		if (!pmic_write(0x44, 0) || !pmic_write(0x40, 1) || !pmic_write(0x46, 0x80)) {
+			return false;
+		}
+		sleep_ms(10);
+		if (!pmic_write(0x44, 0x80)) {
+			return false;
+		}
+	} else {
+		gpio_configure(W->enable_gpio, 0, PULL_NONE, 2, true);
+		gpio_set(W->enable_gpio, false);
+		sleep_ms(10);
+		gpio_set(W->enable_gpio, true);
 	}
 	hakios_say("bt-uart: BT_EN high\n");
 	pins_changed = true;
@@ -280,8 +304,12 @@ clocks_on(void)
 	added_votes = mask & ~rd(VOTE);
 	wr(VOTE, rd(VOTE) | mask);
 	for (unsigned i = 0; i < 3; i++) {
-		if (!wait_clear(gcc + W->clocks[i], 1u << 31, 1000)) {
-			hakios_say("bt-uart: GCC clock %u stays off\n", i);
+		unsigned t;
+		for (t = 0; t < 1000 && !bt_clock_ready(i, rd(gcc + W->clocks[i])); t++) {
+			sleep_us(10);
+		}
+		if (t == 1000) {
+			hakios_say("bt-uart: GCC clock %u stays off (%#x)\n", i, rd(gcc + W->clocks[i]));
 			return false;
 		}
 	}
@@ -332,10 +360,10 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x648), 0xffffffff);
 	wr(SE(0xc44), 0xffffffff);
 	wr(SE(0xd44), 0xffffffff);
+	wr(SE(0x20), 1);
 	wr(SE(0x28), rd(SE(0x28)) | 0x7f);
 	wr(SE(0xe30), rd(SE(0xe30)) | 0xf);
 	wr(SE(0x24), 0x7f);
-	wr(SE(0x20), 1);
 	wr(SE(0x258), rd(SE(0x258)) & ~1u);
 	wr(SE(0x810), rx_depth - 3);
 	wr(SE(0x814), rx_depth - 2);
@@ -353,11 +381,11 @@ uart_init(unsigned sampling, bool flow)
 	wr(SE(0x2a4), 0);
 	wr(SE(0x2a8), 0);
 	wr(SE(0x2ac), 0);
-	/* Linux packing: start bits 7,15,23,31; direction=0, length=7, stop on entry 3. */
-	wr(SE(0x260), 0x0007b8ee);
-	wr(SE(0x264), 0x000fbeee);
-	wr(SE(0x284), 0x0007b8ee);
-	wr(SE(0x288), 0x000fbeee);
+	/* Linux packing (msb_to_lsb=false): start bits 0,8,16,24; direction=0 (LSB first), length=7, stop on entry 3. */
+	wr(SE(0x260), 0x0004380e);
+	wr(SE(0x264), 0x000c3e0e);
+	wr(SE(0x284), 0x0004380e);
+	wr(SE(0x288), 0x000c3e0e);
 	wr(SE(0x254), 0);
 	wr(SE(0x7c), 0);
 	wr(SE(0x48), (div << 4) | 1);
@@ -414,8 +442,9 @@ transmit(const uint8_t *bytes, unsigned length)
 		}
 		wr(SE(0x700), word);
 	}
-	/* (at 115200 baud a byte takes 87 us: the longest packet's last word leaves in about 90 ms) */
-	for (unsigned i = 0; i < 1000 + length; i++) {
+	/* Allow up to 2 s per packet: QCA6490 streams segments with CTS flow control in download mode 3. */
+	uint64_t deadline = now_us() + 2000000;
+	for (unsigned tries = 0; tries < 2000000; tries++) {
 		uint32_t status = rd(SE(0x610));
 
 		if (status & M_ERRORS) {
@@ -425,6 +454,9 @@ transmit(const uint8_t *bytes, unsigned length)
 		if (status & M_DONE) {
 			wr(SE(0x618), status);
 			return true;
+		}
+		if (now_us() >= deadline) {
+			break;
 		}
 		sleep_us(100);
 	}
@@ -541,8 +573,9 @@ uart_loopback(void)
 	}
 	wr(SE(0x22c), 0);
 	/* (said, and nothing more: the controller may answer whatever the engine's own loop gave back) */
-	hakios_say("bt-uart: loopback: %u of %u bytes back%s\n", got, (unsigned)sizeof(probe),
-	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "");
+	hakios_say("bt-uart: loopback: %u of %u bytes back%s [%02x %02x %02x %02x %02x]\n", got, (unsigned)sizeof(probe),
+	    got == sizeof(probe) && !memcmp(back, probe, sizeof(probe)) ? ", the same" : "",
+	    got > 0 ? back[0] : 0, got > 1 ? back[1] : 0, got > 2 ? back[2] : 0, got > 3 ? back[3] : 0, got > 4 ? back[4] : 0);
 	uart_stop_rx();
 	wr(SE(0x630), START);
 }
@@ -562,8 +595,8 @@ version_event(const uint8_t *event, unsigned length)
 	if (length >= 5 && event[1] == 0xff && event[3] == 0 && (event[4] == 2 || event[4] == 0x19)) {
 		offset = 5;
 	} else if (length >= 7 && event[1] == 0x0e && event[4] == 0 && event[5] == 0xfc && event[6] == 0) {
-		/* Modern command-complete response: status followed by qca_btsoc_version. */
-		offset = 7;
+		/* Modern command-complete response: older chips place qca_btsoc_version at +7, while QCA6490+ adds subcmd+len. */
+		offset = (length >= 21 && event[7] == 0x19 && event[8] == 0x0c) ? 9 : 7;
 	} else {
 		return false;
 	}
@@ -573,15 +606,44 @@ version_event(const uint8_t *event, unsigned length)
 	}
 	const uint8_t *p = event + offset;
 
+	chip_rom_ver = (uint16_t)(p[6] | (p[7] << 8));
+	chip_soc_id = little32(p + 8);
 	hakios_say("bt-uart: product id %#x, patch version %#x, ROM version %#x, SoC id %#x\n",
-	    little32(p), p[4] | p[5] << 8, p[6] | p[7] << 8, little32(p + 8));
+	    little32(p), p[4] | p[5] << 8, chip_rom_ver, chip_soc_id);
+	return true;
+}
+
+/* Drain one stray H4 ACL packet (e.g. QCA diagnostic 0x2edc) after reading its 0x02 type byte. */
+static bool
+drain_acl_packet(uint64_t deadline)
+{
+	uint8_t hdr[4], dummy;
+	unsigned handle, len;
+
+	for (unsigned i = 0; i < 4; i++) {
+		if (!receive_byte(&hdr[i], deadline)) {
+			return false;
+		}
+	}
+	handle = (unsigned)hdr[0] | ((unsigned)hdr[1] << 8);
+	len = (unsigned)hdr[2] | ((unsigned)hdr[3] << 8);
+	if (len > 1024) {
+		hakios_say("bt-uart: unexpected H4 packet type 0x2 (handle %#x len %u)\n", handle, len);
+		return false;
+	}
+	for (unsigned i = 0; i < len; i++) {
+		if (!receive_byte(&dummy, deadline)) {
+			return false;
+		}
+	}
+	hakios_say("bt-uart: skipped %u-byte H4 ACL packet (handle %#x) during reset\n", len, handle);
 	return true;
 }
 
 /* One H4 event from the controller by DEADLINE, into EVENT (258 bytes), logged when SAID: its length; 0 when none
- * came in time; -1 when what came is not an event. */
+ * came in time; -1 when what came is not an event (or -2 after skipping a stray ACL packet when skip_acl is true). */
 static int
-receive_event(uint8_t *event, uint64_t deadline, bool said)
+receive_event(uint8_t *event, uint64_t deadline, bool said, bool skip_acl)
 {
 	unsigned length = 3;
 
@@ -590,6 +652,9 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 			return 0;
 		}
 		if (i == 0 && event[0] != 4) {
+			if (event[0] == 2 && skip_acl && drain_acl_packet(deadline)) {
+				return -2;
+			}
 			hakios_say("bt-uart: unexpected H4 packet type %#x\n", event[0]);
 			return -1;
 		}
@@ -611,7 +676,7 @@ receive_event(uint8_t *event, uint64_t deadline, bool said)
 }
 
 static bool
-wait_event(bool version)
+wait_event(bool version, bool skip_acl)
 {
 	uint8_t event[258];
 	uint64_t deadline = now_us() + 500000;
@@ -619,8 +684,11 @@ wait_event(bool version)
 
 	/* A peer flooding unrelated events cannot extend the deadline or the event budget. */
 	for (unsigned n = 0; n < 32; n++) {
-		int length = receive_event(event, deadline, true);
+		int length = receive_event(event, deadline, true, skip_acl);
 
+		if (length == -2) {
+			continue;
+		}
 		if (length < 0) {
 			return false;
 		}
@@ -648,7 +716,7 @@ wait_segment(uint32_t number)
 	uint64_t deadline = now_us() + 2000000;
 
 	for (unsigned n = 0; n < 16; n++) {
-		int length = receive_event(event, deadline, false), answer;
+		int length = receive_event(event, deadline, false, false), answer;
 
 		if (length <= 0) {
 			break;
@@ -664,6 +732,77 @@ wait_segment(uint32_t number)
 	return false;
 }
 
+/* Read the board's DT Bluetooth address (MSB-first) from /chosen/mac-address-bluetooth0. */
+static bool
+dt_bt_address(uint8_t address[6])
+{
+	DTEntry chosen;
+	const void *value;
+	unsigned int size;
+
+	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+	    SecureDTGetProperty(chosen, "mac-address-bluetooth0", &value, &size) != kSuccess ||
+	    size < 6 || value == NULL) {
+		return false;
+	}
+	memcpy(address, value, 6);
+	return (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) != 0;
+}
+
+/* Set BD_ADDR (tag 2), keep 115200 baud (tag 17), and disable IBS (tag 27 bit 0) in NVM TLV. */
+static void
+nvm_disable_ibs(uint8_t *p, uint32_t size)
+{
+	uint8_t addr[6];
+	bool has_addr;
+
+	if (size < 4) {
+		return;
+	}
+	if (p[0] == 4) {
+		for (uint32_t off = 4; off + 4 <= size;) {
+			uint32_t child = ((uint32_t)p[off + 1] | ((uint32_t)p[off + 2] << 8) |
+			    ((uint32_t)p[off + 3] << 16)) + 4u;
+			if (child < 4 || child > size - off) {
+				break;
+			}
+			if (p[off] == 2) {
+				nvm_disable_ibs(p + off, child);
+			}
+			off += child;
+		}
+		return;
+	}
+	if (p[0] != 2) {
+		return;
+	}
+	has_addr = dt_bt_address(addr);
+	for (uint32_t off = 4; off + 12 <= size;) {
+		uint16_t tag = (uint16_t)(p[off] | (p[off + 1] << 8));
+		uint16_t len = (uint16_t)(p[off + 2] | (p[off + 3] << 8));
+		if (len > size - off - 12u) {
+			break;
+		}
+		if (tag == 2 && len == 6 && has_addr) {
+			for (unsigned i = 0; i < 6; i++) {
+				p[off + 12 + i] = addr[5 - i];
+			}
+			hakios_say("bt-uart: NVM BD_ADDR set to %02x:%02x:%02x:%02x:%02x:%02x (tag 2)\n",
+			    addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
+		}
+		if (tag == 17 && len >= 3) {
+			p[off + 12] &= (uint8_t)~0x80u;
+			p[off + 13] = 0;
+			hakios_say("bt-uart: NVM UART kept at 115200 (tag 17)\n");
+		}
+		if (tag == 27 && len >= 1 && (p[off + 12] & 1u) != 0) {
+			p[off + 12] &= (uint8_t)~1u;
+			hakios_say("bt-uart: NVM IBS disabled (tag 27)\n");
+		}
+		off += 12u + len;
+	}
+}
+
 /* The file NAME of the board's firmware directory sent to the controller, in segments: true when all were taken */
 static bool
 download(const char *name)
@@ -672,6 +811,7 @@ download(const char *name)
 	uint64_t size = 0;
 	const uint8_t *data = hakios_image_file(directory, name, &size, NULL);
 	static uint8_t command[BT_QCA_COMMAND_MOST];
+	static uint8_t nvm_copy[16384];
 	struct bt_qca_file f;
 	uint32_t count;
 
@@ -684,6 +824,11 @@ download(const char *name)
 	if (f.kind == BT_QCA_NOT_ONE) {
 		hakios_say("bt-uart: /%s/%s (%llu bytes) is neither a TLV file nor an ELF one\n", directory, name, (unsigned long long)size);
 		return false;
+	}
+	if (f.kind == BT_QCA_NVM && size <= sizeof(nvm_copy)) {
+		memcpy(nvm_copy, data, (size_t)size);
+		nvm_disable_ibs(nvm_copy, (uint32_t)size);
+		data = nvm_copy;
 	}
 	count = bt_qca_segments((uint32_t)size);
 	hakios_say("bt-uart: sending /%s/%s: %s, %llu bytes in %u segments (download mode %u, product %#x, ROM build %#x, "
@@ -709,12 +854,23 @@ static bool
 firmware(void)
 {
 	static const uint8_t reset[] = { 1, 3, 0x0c, 0 };
+	const char *rampatch = W->rampatch;
+	const char *nvm = W->nvm;
 
-	if (!download(W->rampatch) || (W->nvm != NULL && !download(W->nvm))) {
+	if (chip_soc_id == 0x400c0110u && chip_rom_ver == 0x0100u && rampatch != NULL &&
+	    strcmp(rampatch, "hpbtfw21.tlv") == 0) {
+		rampatch = "hpbtfw10.tlv";
+		if (nvm != NULL && strcmp(nvm, "hpnv21.bin") == 0) {
+			nvm = "hpnv10.bin";
+		}
+		hakios_say("bt-uart: SoC %#x ROM %#x uses %s / %s\n", chip_soc_id, chip_rom_ver, rampatch,
+		    nvm != NULL ? nvm : "(none)");
+	}
+	if (!download(rampatch) || (nvm != NULL && !download(nvm))) {
 		return false;
 	}
 	hakios_say("bt-uart: sending HCI_Reset after the firmware\n");
-	return transmit(reset, sizeof(reset)) && wait_event(false);
+	return transmit(reset, sizeof(reset)) && wait_event(false, true);
 }
 
 /* Shared rollback: locks and sleeping are bypassed only at loader return. */
@@ -722,7 +878,11 @@ static void
 bt_cleanup(void)
 {
 	if (enable_changed) {
-		(void)pmic_write(0x44, 0);
+		if (W->enable_ppid != 0) {
+			(void)pmic_write(0x44, 0);
+		} else {
+			gpio_set(W->enable_gpio, false);
+		}
 		enable_changed = false;
 		hakios_say("bt-uart: BT_EN low at quiesce\n");
 	}
@@ -826,8 +986,24 @@ controller_receive(uint8_t *h4, unsigned room, unsigned wait_ms)
 	uint64_t deadline = now_us() + wait_ms * 1000ull;
 	unsigned have = 0, length = 0, header;
 
-	if (room < 5 || !receive_byte(&h4[0], deadline)) {
+	if (room < 5) {
 		return 0;
+	}
+	for (;;) {
+		if (!receive_byte(&h4[0], deadline)) {
+			return 0;
+		}
+		if (h4[0] == 0xfc || h4[0] == 0xfe) {
+			/* QCA IBS: WAKE_ACK / SLEEP_IND (1 byte) */
+			continue;
+		}
+		if (h4[0] == 0xfd) {
+			/* QCA IBS: WAKE_IND -> acknowledge with WAKE_ACK (0xfc) */
+			static const uint8_t wake_ack = 0xfc;
+			(void)transmit(&wake_ack, 1);
+			continue;
+		}
+		break;
 	}
 	have = 1;
 	/* (what a controller sends: ACL 2, SCO 3, an event 4, ISO 5; its header has the length) */
@@ -905,9 +1081,11 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 				goto failed;
 			}
 			uart_state("after setup");
-			uart_loopback();
+			if (w > 0) {
+				uart_loopback();
+			}
 			hakios_say("bt-uart: sending HCI_Reset\n");
-			answered = transmit(reset, sizeof(reset)) && wait_event(false);
+			answered = transmit(reset, sizeof(reset)) && wait_event(false, false);
 			uart_state(answered ? "answered" : "no answer");
 		}
 		if (!answered) {
@@ -915,7 +1093,7 @@ bt_thread(__unused void *arg, __unused wait_result_t result)
 		}
 	}
 	hakios_say("bt-uart: sending Qualcomm EDL_PATCH_GETVER\n");
-	if (!transmit(getver, sizeof(getver)) || !wait_event(true)) {
+	if (!transmit(getver, sizeof(getver)) || !wait_event(true, false)) {
 		goto failed;
 	}
 	if (mode == 2 && W->rampatch != NULL && fw) {
@@ -963,7 +1141,7 @@ hakios_bt_uart_init(void)
 	}
 	const struct hakios_board *b = hakios_board();
 
-	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 || !W->rf_clock ||
+	if (!W->serial_engine || !W->wrapper || !W->supply_count || W->supply_count > 8 ||
 	    !b->clocks.gcc || !b->pins.tlmm || !b->rpmh.rsc || !b->rpmh.cmd_db || !b->spmi.channels) {
 		hakios_say("bt-uart: incomplete bluetooth { }, clocks { }, pins { }, rpmh { } or spmi { }\n");
 		return;

@@ -748,8 +748,17 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
 	} else {
 		ino = APFS_VP(vp)->an_ino;
 		size = APFS_VP(vp)->an_size;
-		if (ubc_upl_map(upl, &address) != KERN_SUCCESS) {
-			error = ENOMEM;
+		{
+			kern_return_t kr = ubc_upl_map(upl, &address);
+			if (kr != KERN_SUCCESS) {
+				static _Atomic uint32_t upl_fails;
+				uint32_t n = os_atomic_inc(&upl_fails, relaxed);
+				if ((n & (n - 1)) == 0) {
+					printf("apfs: pagein ubc_upl_map failed (%u total): kr %d, size %u\n",
+					    n, kr, (unsigned)ap->a_size);
+				}
+				error = ENOMEM;
+			}
 		}
 	}
 	if (error) {
@@ -796,6 +805,12 @@ apfs_vnop_pagein(struct vnop_pagein_args *ap)
 		apfs_unlock(am);
 		os_atomic_dec(&am->am_nx.requests, relaxed);
 		if (error) {
+			static _Atomic uint32_t read_fails;
+			uint32_t n = os_atomic_inc(&read_fails, relaxed);
+			if ((n & (n - 1)) == 0) {
+				printf("apfs: pagein read failed (%u total): error %d, off %lld, want %zu\n",
+				    n, error, (long long)at, want);
+			}
 			break;
 		}
 		if (got == 0) {

@@ -339,7 +339,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #include <san/kasan.h>
  #include <sys/cdefs.h>
  
-@@ -128,6 +130,11 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
+@@ -128,6 +130,13 @@ _Static_assert(ARM_PGBYTES == PMAP_ROOT_ALLOC_SIZE, "Unexpected L1 Size");
  
  extern u_int32_t random(void); /* from <libkern/libkern.h> */
  
@@ -347,11 +347,24 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 + * non-cacheable (see wimg_to_pte); set by a driver before it maps its DMA memory there */
 +extern pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
 +pmap_paddr_t hakios_normal_nc_lo, hakios_normal_nc_hi;
++extern pmap_paddr_t hakios_fb_nc_lo, hakios_fb_nc_hi;
++pmap_paddr_t hakios_fb_nc_lo, hakios_fb_nc_hi;
 +
  static bool alloc_asid(pmap_t pmap);
  static void free_asid(pmap_t pmap);
  static void flush_mmu_tlb_region_asid_async(vm_offset_t va, size_t length, pmap_t pmap, bool last_level_only, bool strong);
-@@ -4952,8 +4959,8 @@ pmap_page_protect_options_with_flush_range(
+@@ -1943,7 +1952,9 @@ pmap_map_bd_with_options(
+ 
+ 	switch (options & PMAP_MAP_BD_MASK) {
+ 	case PMAP_MAP_BD_WCOMB:
+-		if (is_dram_addr(start)) {
++		if (is_dram_addr(start) ||
++		    (hakios_normal_nc_lo < hakios_normal_nc_hi && start >= hakios_normal_nc_lo && end <= hakios_normal_nc_hi) ||
++		    (hakios_fb_nc_lo < hakios_fb_nc_hi && start >= hakios_fb_nc_lo && end <= hakios_fb_nc_hi)) {
+ 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ 		} else {
+ #if HAS_FEAT_XS
+@@ -4952,8 +4963,8 @@ pmap_page_protect_options_with_flush_range(
  			}
  #endif
  			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
@@ -362,7 +375,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  			}
  			goto protect_skip_pve_pass1;
  		}
-@@ -6028,7 +6035,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+@@ -6028,7 +6039,13 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
  		pte |= ARM_PTE_NX | ARM_PTE_PNX;
  		break;
  	case VM_WIMG_WCOMB:
@@ -371,11 +384,13 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
 +		 * the loader's lowdma=) is RAM all the same, and must be Normal non-cacheable rather than
 +		 * Device: the driver bzero()s and memcpy()s it, and DC ZVA or an unaligned access to Device
 +		 * memory is an alignment fault (panic "Unaligned kernel data abort" in bzero). */
-+		if (is_dram_addr(pa) || (pa >= hakios_normal_nc_lo && pa < hakios_normal_nc_hi)) {
++		if (is_dram_addr(pa) ||
++		    (pa >= hakios_normal_nc_lo && pa < hakios_normal_nc_hi) ||
++		    (pa >= hakios_fb_nc_lo && pa < hakios_fb_nc_hi)) {
  			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
  		} else {
  #if HAS_FEAT_XS
-@@ -7235,7 +7246,8 @@ void
+@@ -7235,7 +7252,8 @@ void
  pmap_sync_page_attributes_phys(
  	ppnum_t pp)
  {
@@ -385,7 +400,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  }
  
  #if CONFIG_COREDUMP
-@@ -12243,7 +12255,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12243,7 +12261,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -395,7 +410,7 @@ diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
  #endif
  }
  
-@@ -12253,7 +12266,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+@@ -12253,7 +12272,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
  #if XNU_MONITOR
  	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
  #else
@@ -438,6 +453,18 @@ diff --git a/osfmk/arm/rtclock.c b/osfmk/arm/rtclock.c
 +	 */
 +	*microsecs = (uint32_t)((abstime * USEC_PER_SEC) / rtclock_sec_divisor);
  }
+ 
+ void
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1804,7 +1804,7 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+ 	}
+ }
+ 
+-#define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
++#define ARM64_PHYSMAP_SLIDE_RANGE (64ULL << 20) // 64 MB (was 1 GB; preserve kernel_map VA on 8+ GiB devices)
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
  
  void
 diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
@@ -1276,6 +1303,26 @@ diff --git a/osfmk/arm64/pac_asm.h b/osfmk/arm64/pac_asm.h
  
  /*
   * For pacga diversification we always put the tag type in the
+diff --git a/osfmk/arm64/pcb.c b/osfmk/arm64/pcb.c
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -489,6 +489,16 @@ machine_switch_pmap_and_extended_context(thread_t old, thread_t new)
+ 
+ 
+ 	machine_switch_cpu_data(old, new);
++	if (__improbable((old->rt_audio_base != 0) != (new->rt_audio_base != 0))) {
++		uint64_t cntkctl = __builtin_arm_rsr64("CNTKCTL_EL1");
++		if (new->rt_audio_base != 0) {
++			cntkctl &= ~((uint64_t)CNTKCTL_EL1_PL0VCTEN);
++		} else {
++			cntkctl |= CNTKCTL_EL1_PL0VCTEN;
++		}
++		__builtin_arm_wsr64("CNTKCTL_EL1", cntkctl);
++		__builtin_arm_isb(ISB_SY);
++	}
+ }
+ 
+ /*
 diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
 --- a/osfmk/arm64/proc_reg.h
 +++ b/osfmk/arm64/proc_reg.h
@@ -1398,7 +1445,46 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  		handle_uncategorized(&context->ss);
  		break;
  
-@@ -2989,7 +3013,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
+@@ -2790,6 +2814,11 @@ static void
+ handle_mach_absolute_time_trap(arm_saved_state_t *state)
+ {
+ 	uint64_t now = mach_absolute_time();
++	uint64_t base = current_thread()->rt_audio_base;
++
++	if (__improbable(base != 0 && now > base)) {
++		now = base + ((now - base) * 5ull) / 4ull;
++	}
+ 	saved_state64(state)->x[0] = now;
+ }
+ 
+@@ -2801,7 +2830,6 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
+ }
+ 
+ 
+-__attribute__((noreturn))
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ {
+@@ -2819,6 +2847,18 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
+ 	}
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
++	if (((instr & 0xffffffe0u) == 0xd53be040u || (instr & 0xffffffe0u) == 0xd53be0c0u) &&
++	    current_thread()->rt_audio_base != 0) {
++		uint64_t base = current_thread()->rt_audio_base;
++		uint64_t now = mach_absolute_time();
++		uint64_t virt_now = now > base ? base + ((now - base) * 5ull) / 4ull : now;
++		unsigned rt = instr & 0x1fu;
++		if (rt < 29) {
++			saved_state64(state)->x[rt] = virt_now - rtclock_base_abstime;
++		}
++		add_saved_state_pc(state, 4);
++		return;
++	}
+ 	codes[1] = instr;
+ 
+ 	exception_triage(exception, codes, numcodes);
+@@ -2989,7 +3029,10 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
  	uint32_t                   instr     = 0;
  
  	if (PSR64_IS_KERNEL(get_saved_state_cpsr(state))) {
@@ -1410,7 +1496,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  	}
  
  	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
-@@ -3236,12 +3263,23 @@ sleh_interrupt_handler_epilogue(void)
+@@ -3236,12 +3279,23 @@ sleh_interrupt_handler_epilogue(void)
  	recount_leave_interrupt();
  }
  
@@ -1889,17 +1975,28 @@ diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
  				 * Framebuffers would normally use VM_WIMG_RT, which
  				 * io_map doesn't support.  However this buffer is set up
  				 * by the bootloader and doesn't require D$ cleaning, so
-@@ -2877,7 +2885,9 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2877,7 +2885,20 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  				} else {
  					newMapSize = (unsigned int) round_page(new_vinfo.v_height * new_vinfo.v_rowbytes);                      /* Remember size */
  				}
++#if defined(__arm64__)
++				{
++					extern pmap_paddr_t hakios_fb_nc_lo, hakios_fb_nc_hi;
++					uint32_t fb_wc = 1;
++					PE_parse_boot_argn("fb_wc", &fb_wc, sizeof(fb_wc));
++					if (flags == VM_WIMG_WCOMB && fb_wc != 0 && new_vinfo.v_physaddr != 0 && newMapSize != 0) {
++						hakios_fb_nc_lo = trunc_page_64(new_vinfo.v_physaddr);
++						hakios_fb_nc_hi = round_page_64(new_vinfo.v_physaddr + newMapSize);
++					}
++				}
++#endif
 +				loader_checkpoint(53);   /* hakios: about to map the framebuffer */
  				newVideoVirt = ml_io_map_unmappable((vm_map_offset_t)new_vinfo.v_physaddr, newMapSize, flags);   /* Allocate address space for framebuffer */
 +				loader_checkpoint(54);   /* hakios: framebuffer mapped */
  			}
  			new_vinfo.v_baseaddr = newVideoVirt + boot_vinfo->v_offset;                     /* Set the new framebuffer address */
  		}
-@@ -2927,6 +2937,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+@@ -2927,6 +2948,7 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
  			gc_ops.show_cursor  = vc_reverse_cursor;
  			gc_ops.update_color = vc_update_color;
  			gc_initialize(&vinfo);

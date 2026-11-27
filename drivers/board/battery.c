@@ -302,7 +302,8 @@ battery_tell_ios(const struct loader_battery *sample)
 	state.voltage_uv = mv > 0 ? mv * 1000 : 0;
 	state.current_ua = -ma * 1000;
 	state.temperature_hundredths = battery_plausible_c(sample->temperature_c) * 100;
-	state.present = (sample->flags & LOADER_BATTERY_PRESENT) != 0;
+	bool valid_soc = (sample->flags & LOADER_BATTERY_VALID) != 0 && sample->soc_percent >= 0 && sample->soc_percent <= 100;
+	state.present = (sample->flags & LOADER_BATTERY_PRESENT) != 0 || valid_soc;
 	state.external = external;
 	/* (POWER_SUPPLY_STATUS_*: charging 1, discharging 2, not charging 3, full 4) */
 	state.status = !external ? 2 : gaining ? 1 : battery_shown_tenths >= 1000 ? 4 : 3;
@@ -363,7 +364,8 @@ battery_poll(void)
 	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
 	battery_current_ma = sample.current_ma;
 	battery_temperature_c = battery_plausible_c(sample.temperature_c);
-	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0;
+	bool valid_soc = (sample.flags & LOADER_BATTERY_VALID) != 0 && sample.soc_percent >= 0 && sample.soc_percent <= 100;
+	battery_present = (sample.flags & LOADER_BATTERY_PRESENT) != 0 || valid_soc;
 	battery_charger_present = (sample.flags & LOADER_BATTERY_CHARGER_PRESENT) != 0;
 	battery_charging = (sample.flags & LOADER_BATTERY_CHARGING) != 0;
 	battery_soc_estimated = (sample.flags & LOADER_BATTERY_SOC_ESTIMATED) != 0;

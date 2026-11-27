@@ -26,8 +26,13 @@ D:	Documentation/ram-budget.md
 
 AUDIO
 F:	drivers/board/audio.c
+F:	drivers/board/audio_volume.inc
 F:	drivers/board/sound.c
+F:	drivers/board/sound_venus.inc
 F:	drivers/board/speaker.c
+F:	drivers/board/speaker_venus.inc
+F:	drivers/board/venus_cs35_output.inc
+F:	drivers/board/venus_cs35_power.h
 F:	drivers/board/mic.c
 F:	drivers/board/guard.c
 F:	drivers/board/adsp.c
@@ -406,6 +411,7 @@ D:	Documentation/release.ru.md
 
 TOUCH SCREENS
 F:	drivers/board/goodix.c
+F:	drivers/board/st_fts.h
 F:	drivers/board/fts.c
 F:	drivers/board/fts_protocol.h
 F:	drivers/board/ft5x06.c
@@ -424,6 +430,11 @@ K:	touch-goodix, touch-ft3658u, touch-ft5x06; touchscreen=
 
 WI-FI AND THE NETWORK
 F:	drivers/board/wifi.c
+F:	drivers/board/wifi_pcie.c
+F:	drivers/board/wifi_pcie.h
+F:	drivers/board/wifi_pcie_mhi.h
+F:	drivers/board/wifi_pcie_qrtr.c
+F:	drivers/board/wifi_pcie_radio.c
 F:	drivers/board/wlfw.c
 F:	drivers/board/lx.c
 F:	drivers/board/sta.c

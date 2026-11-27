@@ -865,6 +865,7 @@ static struct {
 	uint8_t *memory;
 	unsigned long long address;		/* the radio's, of the first byte */
 	uint32_t rings_used;
+	uint32_t size, rings_limit;
 	uint32_t free_slots[POOL_SLOTS], free_count;
 } pool;
 
@@ -874,7 +875,9 @@ lx_pool_init(void)
 	if (pool.memory != NULL) {
 		return (0);
 	}
-	pool.memory = lx_os_radio_memory(POOL_SIZE, &pool.address);
+	pool.rings_limit = lx_os_radio_model() == 1 ? 32u << 20 : POOL_RINGS;
+	pool.size = pool.rings_limit + (POOL_SIZE - POOL_RINGS);
+	pool.memory = lx_os_radio_memory(pool.size, &pool.address);
 	if (pool.memory == NULL) {
 		return (ENOMEM);
 	}
@@ -882,39 +885,66 @@ lx_pool_init(void)
 		pool.free_slots[i] = POOL_SLOTS - 1 - i;
 	}
 	pool.free_count = POOL_SLOTS;
-	printf("lx: %u MB for the radio to read and write; it knows them from %#llx on\n", POOL_SIZE >> 20, pool.address);
+	printf("lx: %u MB for the radio to read and write; it knows them from %#llx on\n", pool.size >> 20, pool.address);
 	return (0);
 }
 
 static bool
 in_pool(const void *memory, size_t size)
 {
-	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + POOL_SIZE);
+	return ((const uint8_t *)memory >= pool.memory && (const uint8_t *)memory + size <= pool.memory + pool.size);
 }
 
 void *
 linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t flag)
 {
 	uint32_t at;
+	size_t alignment = 64, quantum = 64;
+	uint32_t limit = pool.rings_limit != 0 ? pool.rings_limit : POOL_RINGS;
 
-	/* (a size that rounding up would carry past the largest there is, back to a few bytes: none, as Linux's) */
-	if (size > POOL_RINGS) {
+	/*
+	 * Preserve Linux DMA power-of-two order alignment for PCIe QCA6490
+	 * (firmware rejects QMI target memory segments that are not naturally
+	 * aligned to their power-of-two size order).
+	 */
+	if (lx_os_radio_model() == 1) {
+		alignment = quantum = 16384;
+		if (size > limit) {
+			printf("lx: no room for %zu more bytes of rings\n", size);
+			return (NULL);
+		}
+		while (alignment < size) {
+			alignment <<= 1;
+		}
+	} else if (size > limit) {
+		/* (a size that rounding up would carry past the largest there is, back to a few bytes: none, as Linux's) */
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
 	}
-	size = roundup2(size, 64);
+	if (size == 0 || size > UINT32_MAX - quantum + 1) {
+		return (NULL);
+	}
+	size = roundup2(size, quantum);
 	lx_os_lock();
-	/*
-	 * (as Linux gives it: a piece of a page or more starts on a page -- what the firmware is handed whole, the QMI target
-	 * memory's chunks, may need it -- and a smaller one on 64 bytes)
-	 */
-	at = size >= 4096 ? roundup2(pool.rings_used, 4096) : pool.rings_used;
-	if (pool.memory == NULL || at + size > POOL_RINGS) {
+	if (pool.memory == NULL) {
 		lx_os_unlock();
 		printf("lx: no room for %zu more bytes of rings\n", size);
 		return (NULL);
 	}
-	pool.rings_used = at + size;
+	/*
+	 * (on AHB: a piece of a page or more starts on a page; on PCIe:
+	 * power-of-two alignment for the segment size)
+	 */
+	uint64_t start = alignment > 64 ? roundup2(pool.address + pool.rings_used, alignment) :
+	    (size >= 4096 ? pool.address + roundup2(pool.rings_used, 4096) : pool.address + pool.rings_used);
+	if (start < pool.address || start - pool.address > pool.rings_limit ||
+	    size > pool.rings_limit || (start - pool.address) > pool.rings_limit - size) {
+		lx_os_unlock();
+		printf("lx: no room for %zu more bytes of rings\n", size);
+		return (NULL);
+	}
+	at = (uint32_t)(start - pool.address);
+	pool.rings_used = at + (uint32_t)size;
 	lx_os_unlock();
 	bzero(pool.memory + at, size);
 	*dma_handle = pool.address + at;
@@ -958,7 +988,7 @@ pmap_kextract(vm_offset_t va)
 dma_addr_t
 lkpi_dma_map_phys(struct device *dev, vm_paddr_t address, size_t length, enum dma_data_direction direction, unsigned long attributes)
 {
-	if (address < pool.address || address + length > pool.address + POOL_SIZE) {
+	if (address < pool.address || address + length > pool.address + pool.size) {
 		printf("lx: memory is given to the radio that it cannot reach (%zu bytes)\n", length);
 		return (DMA_MAPPING_ERROR);
 	}
@@ -1008,7 +1038,7 @@ linuxkpi_dev_alloc_skb(size_t size, gfp_t gfp)
 	skb->prev = skb->next = skb;
 	skb->shinfo = (struct skb_shared_info *)((uint8_t *)skb + roundup2(sizeof(struct sk_buff), 64));
 	skb->truesize = size + NET_SKB_PAD;
-	skb->head = skb->data = pool.memory + POOL_RINGS + (size_t)slot * POOL_SLOT;
+	skb->head = skb->data = pool.memory + pool.rings_limit + (size_t)slot * POOL_SLOT;
 	skb_reset_tail_pointer(skb);
 	skb->end = skb->head + size + NET_SKB_PAD;
 	skb_reserve(skb, NET_SKB_PAD);
@@ -1021,9 +1051,9 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 	if (skb == NULL) {
 		return;
 	}
-	if (in_pool(skb->head, 1) && skb->head >= pool.memory + POOL_RINGS) {
+	if (in_pool(skb->head, 1) && skb->head >= pool.memory + pool.rings_limit) {
 		lx_os_lock();
-		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT);
+		pool.free_slots[pool.free_count++] = (uint32_t)((skb->head - (pool.memory + pool.rings_limit)) / POOL_SLOT);
 		lx_os_unlock();
 	}
 	lkpi_kfree(skb->m);
@@ -1329,7 +1359,7 @@ void
 lx_memory_say(void)
 {
 	lx_tell("lx: memory: %ld pieces of the kernel's out, %ld KB; of the radio's %u MB: %u KB of rings, %u of %u buffers out\n",
-	    allocations, allocated >> 10, POOL_SIZE >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
+	    allocations, allocated >> 10, pool.size >> 20, pool.rings_used >> 10, POOL_SLOTS - pool.free_count, POOL_SLOTS);
 }
 
 int

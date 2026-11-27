@@ -35,6 +35,7 @@
 #include "kernel.h"
 #include "cache.h"
 #include "board.h"
+#include "wifi_pcie.h"
 
 #define say hakios_wifi_say
 
@@ -91,6 +92,10 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 	uint64_t physical;
 	bool early = false;
 
+	if (lx_os_radio_model() == 1) {
+		return hakios_wifi_pcie_driver_memory(size, address);
+	}
+
 	size = round_page(size);
     if (size <= lx_early_pool_bytes && lx_early_pool != 0) {
         /* (a pool as large as the board asked for, or larger: what the driver asks for fits in it) */
@@ -142,6 +147,26 @@ lx_os_map_registers(unsigned long long physical, unsigned long size)
 	}
 	mapped = ml_io_map_unmappable(page, round_page(physical + size) - page, VM_WIMG_IO);
 	return mapped == 0 ? NULL : (void *)(mapped + (physical - page));
+}
+
+void *
+lx_os_pcie_bar(void)
+{
+	return lx_os_radio_model() == 1 ? hakios_wifi_pcie_driver_bar() : NULL;
+}
+
+unsigned
+lx_os_pcie_read(unsigned offset)
+{
+	return lx_os_radio_model() == 1 ? hakios_wifi_pcie_register_read(offset) : 0;
+}
+
+void
+lx_os_pcie_write(unsigned offset, unsigned value)
+{
+	if (lx_os_radio_model() == 1) {
+		hakios_wifi_pcie_register_write(offset, value);
+	}
 }
 
 /* ---- saying things ----------------------------------------------------------------------------------- */

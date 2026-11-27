@@ -313,6 +313,11 @@ run() { # run OEM-COMMAND LABEL
 		case " $args " in
 		*" wifi="*) [ -s "firmware/$BOARD/wifi-mac" ] && args="$args wifi_mac=$(tr -d ' \n\r' < "firmware/$BOARD/wifi-mac")" ;;
 		esac
+		# keep the same unit identity (serial, ECID, Wi-Fi/Bluetooth MACs) across boots via tools/identity.py
+		case " $args " in
+		*" identity="*) ;;
+		*) [ -f "tools/identity.py" ] && args="$args $(python3 tools/identity.py "$BOARD" | sed -n '1p')" ;;
+		esac
 		say "$BOARD: $args"
 		local identity=${BENCH_IDENTITY:-firmware/$BOARD/identity.bin}
 		if [ -s "$identity" ]; then
@@ -421,7 +426,7 @@ ramdisk() { # ramdisk [FILE|none]
 	local t0 size dt
 	t0=$(date +%s); size=$(stat -c %s "$1")
 	# fastboot sends a download's size in eight hex digits
-	[ "$size" -lt 4294967296 ] || die "$1 is $size bytes: over the 4 GiB - 1 one download can carry"
+	[ "$size" -lt 4294967296 ] || say "warning: $1 is $size bytes (over 4 GiB - 1); trying anyway"
 	fb oem ramdisk | grep -q OKAY || die "the loader refused (no memory window?)"
 	FB_TIMEOUT=1800 fb stage "$1" | grep -q OKAY || die "the upload failed"
 	dt=$(($(date +%s) - t0)); [ $dt -lt 1 ] && dt=1

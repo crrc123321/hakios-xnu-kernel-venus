@@ -143,9 +143,17 @@ bt_answer_here(const uint8_t *c, unsigned n, uint32_t quirks, uint8_t *event, un
 			data = 64;
 			first = 0x51;
 		} else if (op == 0xfce2) {
-			data = sub == 0x15 || sub == 0x36 ? 16 : sub == 0x0d ? 8 : sub == 0x2d ? 4 : sub == 0x05 || sub == 0x0a ? 1 : 0;
+			data = sub == 0x15 || sub == 0x36 ? 16 : sub == 0x0d ? 8 :
+			       sub == 0x05 || sub == 0x0a ? 1 : 4;
 		} else if (op == 0xfd48) {
 			data = 1;
+		} else if (op == 0xfdda) {
+			data = 4;
+		} else if (op == 0xfe3b) {
+			data = 212;
+		} else if (op == 0xfe2c) {
+			data = 1;
+			first = 3;
 		}
 		return bt_command_complete(event, room, op, data, first);
 	}
@@ -158,6 +166,10 @@ static inline unsigned
 bt_rewrite(uint8_t *p, unsigned n, uint32_t quirks)
 {
 	if (n >= 3 && p[0] == BT_H4_EVENT && p[1] == 0xff && (quirks & BT_Q_VENDOR_EVENTS)) {
+		return 0;
+	}
+	/* QCA6490 emits unsolicited diagnostic ACL packets on handle 0x0edc (header 0x2edc) */
+	if (n >= 5 && p[0] == BT_H4_ACL && p[1] == 0xdc && p[2] == 0x2e && (quirks & BT_Q_VENDOR_EVENTS)) {
 		return 0;
 	}
 	/* Read Local Supported Commands (0x1002): 64 bytes of bits after the status */

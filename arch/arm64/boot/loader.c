@@ -71,16 +71,14 @@ efi_main(efi_handle image, efi_system_table *st)
 	IMAGE = image;
 
 	BS->set_watchdog_timer(0, 0, 0, NULL);
-	console_banner();
-	print("XNULOADER v3  |  UEFI recovery\n");
-	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
-	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
 
 	PLAT = &platform_qemu_virt;
+	int have_gop = 0, unknown_fb = 0;
 	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
 	    GOP->mode->info == NULL || GOP->mode->fb_base == 0) {
 		GOP = NULL;                     /* no display (QEMU without -device ramfb) */
 	} else {
+		have_gop = 1;
 		SCREEN.base = GOP->mode->fb_base;
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
@@ -94,6 +92,15 @@ efi_main(efi_handle image, efi_system_table *st)
 		if (PLAT == &platform_qemu_virt && SCREEN.base == platform_qemu_virt.fb_base)
 			ramfb_phone_screen();
 		else if (PLAT == &platform_qemu_virt)
+			unknown_fb = 1;
+	}
+
+	console_banner(str_eq(PLAT->name, "venus") ? "Mi 11" : "POCO X5 Pro");
+	print("XNULOADER v3  |  UEFI recovery\n");
+	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
+	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
+	if (have_gop) {
+		if (unknown_fb)
 			print("display: unknown framebuffer; keeping the firmware mode\n");
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
@@ -113,6 +120,10 @@ efi_main(efi_handle image, efi_system_table *st)
 	if ((!have_payload || pi.usb_mode) && usb_start()) {
 		flush_log();
 		usb_command_loop();
+	}
+	if (have_payload && pi.usb_mode) {
+		print("usb_mode failed; holding 15s before reboot\n");
+		BS->stall(15000000);
 	}
 	if (!have_payload) {
 		print("USB recovery unavailable; holding in loader\n");

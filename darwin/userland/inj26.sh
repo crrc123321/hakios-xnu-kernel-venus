@@ -84,6 +84,8 @@ $DYN -O2 -DHAKIOS_IOS27 -dynamiclib -install_name /hakios/lib/libhakios-capture.
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
+# BlueTool's XPC RunBuiltinScript/RunCommand answered result=0 immediately on non-Apple boards (etc/inject.conf names BlueTool)
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-bluetool.dylib -Wl,-undefined,dynamic_lookup -o "$O/libhakios-bluetool.dylib" "$RN/userland/inject_bluetool.c"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	pac_strip "$f"
 	"$LDID" -S "$f"

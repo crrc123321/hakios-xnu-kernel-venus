@@ -163,6 +163,9 @@ static TUNABLE(uint32_t, gDiff, "fb_diff", 0);
 static TUNABLE(uint32_t, gFilter, "fb_filter", 1);
 static TUNABLE(uint32_t, gRefreshHz, "fb_hz", kFBRefreshHz);
 static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 0);
+static TUNABLE(uint32_t, gFlip, "fb_flip", 1);
+static TUNABLE(uint32_t, gFlipZeroCopy, "fb_zc", 0);
+static TUNABLE(uint32_t, gGPUBlit, "fb_gpu", 1);
 /*
  * Boot-arg fb_double=1: the frame is scaled into a copy in ordinary memory first and copied to the
  * panel's memory afterwards. Without a tearing-effect signal or a page flip that hides no tear, and on
@@ -176,7 +179,7 @@ static TUNABLE(uint32_t, gDoubleBuffer, "fb_double", 0);
  * drawRows()). Three by default: a frame is in the panel's memory 3 ms after its turn instead of 9
  * to 10 (the phone, 15 October; fb_threads=1 is how it was).
  */
-static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
+static TUNABLE(uint32_t, gThreads, "fb_threads", 8);
 /*
  * Boot-arg fb_yuv=1: a swap layer of two planes ('420f', '420v': a video's frames, the camera's preview) is drawn as
  * well, under the others, and the four-byte layers drawn after it in that swap are laid over it by their alpha
@@ -269,6 +272,14 @@ recStep(void)
 extern "C" bool hakios_display_scan_start(void);
 extern "C" bool hakios_display_scan(uint32_t * frame, uint32_t * line);
 extern "C" bool hakios_display_scan_video(void);
+extern "C" bool hakios_display_flip_init(void);
+extern "C" bool hakios_display_map_slot(unsigned slot, uint64_t phys_addr, uint64_t size);
+extern "C" bool hakios_display_map_pages(unsigned slot, const uint64_t * phys_pages, uint32_t page_count);
+extern "C" bool hakios_display_flip(uint64_t iova_addr);
+extern "C" bool hakios_display_flip_scaled(uint64_t iova_addr, uint32_t src_w, uint32_t src_h, uint32_t stride);
+extern "C" bool hakios_gpu_scale_blit(IOMemoryDescriptor * srcDesc, uint32_t srcOffset, uint32_t srcW, uint32_t srcH,
+    uint32_t srcPitch, IOMemoryDescriptor * dst0, IOMemoryDescriptor * dst1, unsigned dstIdx, uint32_t dstW,
+    uint32_t dstH, uint32_t dstPitch, bool filter);
 static TUNABLE(uint32_t, gScan, "fb_scan", 1);
 /* fb_scan_lead=US: the first lead from a frame's start to its target, 1000 to 8000 microseconds (default 2000) */
 static TUNABLE(uint32_t, gScanLeadUs, "fb_scan_lead", 2000);
@@ -429,6 +440,11 @@ public:
 	uint8_t *       fBase;                  /* the boot framebuffer: the panel */
 	uint8_t *       fBackBuffer;            /* RAM backbuffer for tear-free double buffering */
 	IOBufferMemoryDescriptor * fBackBufferDescriptor;
+	bool            fFlip;                  /* DPU hardware page-flip active */
+	uint8_t *       fFlipBuf[2];
+	IOBufferMemoryDescriptor * fFlipDesc[2];
+	uint64_t        fFlipPhys[2];
+	unsigned        fFlipIndex;
 	uint32_t        fPanelWidth, fPanelHeight, fRowBytes;
 	uint32_t        fWidth, fHeight;        /* the display as user space sees it */
 	MiniIOSurface * fDefaultSurface;
@@ -713,7 +729,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	thread_set_thread_name(thread, "frames to the panel");
 	thread_deallocate(thread);
 	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
-	if (gSmallCores && hakios_slow_cores() >= 2 && fThreads > hakios_slow_cores()) {
+	if (!gFlip && gSmallCores && hakios_slow_cores() >= 2 && fThreads > hakios_slow_cores()) {
 		fThreads = hakios_slow_cores();
 	}
 	fHelperLock = IOLockAlloc();
@@ -780,7 +796,42 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gScan) {
 		scanCalibrate();
 	}
-	if (gDoubleBuffer || hakios_backlight_soft()) {
+	if (gFlip != 0 && !hakios_backlight_soft() && hakios_display_flip_init()) {
+		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
+		bool ok = true;
+		for (unsigned i = 0; i < 2; i++) {
+			fFlipDesc[i] = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+			    kIODirectionInOut | kIOMemoryPhysicallyContiguous | kIOMapWriteCombineCache, backBufferSize, ~0ULL);
+			if (fFlipDesc[i] == NULL) {
+				IOLog("MiniIOMobileFramebuffer: DPU flip alloc[%u] (%u KB) returned NULL\n", i, (unsigned) (backBufferSize >> 10));
+				ok = false;
+				break;
+			}
+			fFlipBuf[i] = (uint8_t *) fFlipDesc[i]->getBytesNoCopy();
+			fFlipPhys[i] = fFlipDesc[i]->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
+			if (fFlipBuf[i] == NULL || fFlipPhys[i] == 0 || !hakios_display_map_slot(i, fFlipPhys[i], backBufferSize)) {
+				IOLog("MiniIOMobileFramebuffer: DPU flip buf[%u] unusable (buf=%p phys=%#llx)\n", i, fFlipBuf[i], fFlipPhys[i]);
+				ok = false;
+				break;
+			}
+			bzero(fFlipBuf[i], backBufferSize);
+		}
+		if (ok) {
+			fFlip = true;
+			fFlipIndex = 0;
+			fBackBuffer = fFlipBuf[0];
+			fBackBufferDescriptor = NULL;
+			IOLog("MiniIOMobileFramebuffer: DPU page-flip enabled (A=%#llx B=%#llx, %u KB each)\n",
+			    fFlipPhys[0], fFlipPhys[1], (unsigned) (backBufferSize >> 10));
+		} else {
+			for (unsigned i = 0; i < 2; i++) {
+				OSSafeReleaseNULL(fFlipDesc[i]);
+				fFlipBuf[i] = NULL;
+				fFlipPhys[i] = 0;
+			}
+		}
+	}
+	if (!fFlip && (gDoubleBuffer || hakios_backlight_soft())) {
 		vm_size_t backBufferSize = (vm_size_t) fPanelHeight * fRowBytes;
 		IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
 		    kIODirectionInOut, backBufferSize, 64);
@@ -795,7 +846,7 @@ IOMobileFramebuffer::start(IOService * provider)
 			fBackBuffer = NULL;
 			fBackBufferDescriptor = NULL;
 		}
-	} else {
+	} else if (!fFlip) {
 		fBackBuffer = NULL;
 		fBackBufferDescriptor = NULL;
 	}
@@ -974,6 +1025,139 @@ sample_at(int64_t i, int64_t in, int64_t out)
 	return at < 0 ? 0 : at > (in - 1) * 256 ? (in - 1) * 256 : at;
 }
 
+static inline void
+blendRowVerticalNeon(const uint32_t * __restrict upper, const uint32_t * __restrict lower,
+    uint32_t * __restrict mixed, uint32_t first, uint32_t last, uint32_t weight)
+{
+	uint32_t count = last - first + 1;
+	const uint8_t * u = (const uint8_t *) (upper + first);
+	const uint8_t * l = (const uint8_t *) (lower + first);
+	uint8_t * m = (uint8_t *) (mixed + first);
+	uint32_t inv = 256 - weight;
+	uint32_t vecCount = count >> 2;
+
+	if (vecCount != 0) {
+		uint64_t n = vecCount;
+		__asm__ volatile (
+		    "dup v6.8h, %w[inv]\n"
+		    "dup v7.8h, %w[wt]\n"
+		    "1:\n"
+		    "ldr q0, [%[u]], #16\n"
+		    "ldr q1, [%[l]], #16\n"
+		    "uxtl v2.8h, v0.8b\n"
+		    "uxtl2 v3.8h, v0.16b\n"
+		    "uxtl v4.8h, v1.8b\n"
+		    "uxtl2 v5.8h, v1.16b\n"
+		    "mul v2.8h, v2.8h, v6.8h\n"
+		    "mla v2.8h, v4.8h, v7.8h\n"
+		    "mul v3.8h, v3.8h, v6.8h\n"
+		    "mla v3.8h, v5.8h, v7.8h\n"
+		    "shrn v0.8b, v2.8h, #8\n"
+		    "shrn2 v0.16b, v3.8h, #8\n"
+		    "str q0, [%[m]], #16\n"
+		    "subs %[n], %[n], #1\n"
+		    "b.ne 1b\n"
+		    : [u] "+r" (u), [l] "+r" (l), [m] "+r" (m), [n] "+r" (n)
+		    : [inv] "r" (inv), [wt] "r" (weight)
+		    : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "cc", "memory"
+		);
+	}
+	for (uint32_t c = first + (vecCount << 2); c <= last; c++) {
+		mixed[c] = blend(upper[c], lower[c], weight);
+	}
+}
+
+/*
+ * Emit one scaled row without branches or unaligned writes (8-byte stores encourage aligned stp
+ * pairs on ARM64, safe on both Device and Normal-NC framebuffer memory).
+ */
+template <bool Filtered>
+static inline void
+storeRowScaled(uint32_t * __restrict out, const uint32_t * __restrict from, const uint32_t * __restrict column,
+    const uint16_t * __restrict weights, uint32_t n)
+{
+	auto pixelAt = [=](uint32_t idx) -> uint32_t {
+		uint32_t c = column[idx];
+
+		if constexpr (Filtered) {
+			return blend(from[c], from[c + 1], weights[idx]);
+		}
+		return from[c];
+	};
+	uint32_t i = 0;
+
+	if (i < n && (((uintptr_t) (out + i)) & 7u) != 0) {
+		out[i] = pixelAt(i);
+		i++;
+	}
+	if ((((uintptr_t) (out + i)) & 7u) == 0) {
+		if constexpr (Filtered) {
+			if ((((uintptr_t) (out + i)) & 15u) != 0 && i + 1 < n) {
+				*(uint64_t *) (void *) (out + i) = (uint64_t) pixelAt(i) | ((uint64_t) pixelAt(i + 1) << 32);
+				i += 2;
+			}
+			for (; i + 3 < n; i += 4) {
+				uint32_t c0 = column[i], c1 = column[i + 1], c2 = column[i + 2], c3 = column[i + 3];
+				uint64_t ab0, ab1, ab2, ab3;
+				uint64_t w0123;
+
+				__builtin_memcpy(&ab0, from + c0, 8);
+				__builtin_memcpy(&ab1, from + c1, 8);
+				__builtin_memcpy(&ab2, from + c2, 8);
+				__builtin_memcpy(&ab3, from + c3, 8);
+				__builtin_memcpy(&w0123, weights + i, 8);
+				__asm__ volatile (
+				    "fmov d0, %[ab0]\n"
+				    "fmov d1, %[ab1]\n"
+				    "fmov d2, %[ab2]\n"
+				    "fmov d3, %[ab3]\n"
+				    "trn1 v4.2s, v0.2s, v1.2s\n"
+				    "trn2 v5.2s, v0.2s, v1.2s\n"
+				    "trn1 v6.2s, v2.2s, v3.2s\n"
+				    "trn2 v7.2s, v2.2s, v3.2s\n"
+				    "mov v4.d[1], v6.d[0]\n"
+				    "mov v5.d[1], v7.d[0]\n"
+				    "fmov d6, %[w]\n"
+				    "zip1 v6.8h, v6.8h, v6.8h\n"
+				    "zip1 v7.8h, v6.8h, v6.8h\n"
+				    "zip2 v16.8h, v6.8h, v6.8h\n"
+				    "movi v17.8h, #1, lsl #8\n"
+				    "sub v18.8h, v17.8h, v7.8h\n"
+				    "sub v19.8h, v17.8h, v16.8h\n"
+				    "uxtl v0.8h, v4.8b\n"
+				    "uxtl2 v1.8h, v4.16b\n"
+				    "uxtl v2.8h, v5.8b\n"
+				    "uxtl2 v3.8h, v5.16b\n"
+				    "mul v0.8h, v0.8h, v18.8h\n"
+				    "mla v0.8h, v2.8h, v7.8h\n"
+				    "mul v1.8h, v1.8h, v19.8h\n"
+				    "mla v1.8h, v3.8h, v16.8h\n"
+				    "shrn v0.8b, v0.8h, #8\n"
+				    "shrn2 v0.16b, v1.8h, #8\n"
+				    "str q0, [%[out]]\n"
+				    :
+				    : [ab0] "r" (ab0), [ab1] "r" (ab1), [ab2] "r" (ab2), [ab3] "r" (ab3),
+				      [w] "r" (w0123), [out] "r" (out + i)
+				    : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "memory"
+				);
+			}
+		} else {
+			for (; i + 3 < n; i += 4) {
+				uint64_t * __restrict out64 = (uint64_t *) (void *) (out + i);
+
+				out64[0] = (uint64_t) pixelAt(i) | ((uint64_t) pixelAt(i + 1) << 32);
+				out64[1] = (uint64_t) pixelAt(i + 2) | ((uint64_t) pixelAt(i + 3) << 32);
+			}
+		}
+		for (; i + 1 < n; i += 2) {
+			*(uint64_t *) (void *) (out + i) = (uint64_t) pixelAt(i) | ((uint64_t) pixelAt(i + 1) << 32);
+		}
+	}
+	for (; i < n; i++) {
+		out[i] = pixelAt(i);
+	}
+}
+
 /*
  * The rows of one layer, from `y0` to `y1` (panel rows), as drawLayer() has worked them out:
  * scaling a whole frame takes one processor some 9 ms, so with boot-arg fb_threads=N it is shared
@@ -1032,11 +1216,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 
 				uint32_t * __restrict mixed = blendRow;
 
-				for (uint32_t c = first; c <= last; c++) {
-					uint32_t a = upper[c], b = lower[c];
-
-					mixed[c] = a == b ? a : blend(a, b, weight);           /* (most of a screen is the same as next to it) */
-				}
+				blendRowVerticalNeon(upper, lower, mixed, first, last, weight);
 				from = blendRow;
 			}
 		} else {
@@ -1060,21 +1240,23 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			const uint32_t * __restrict column = fColumn + cx0;
 			const uint16_t * __restrict weights = fColumnWeight + cx0;
 			uint32_t * __restrict out = to + cx0;
+			uint32_t n = (uint32_t) (cx1 - cx0);
 
-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
-				uint32_t c = column[i], w = weights[i], a = from[c];
-				uint32_t value = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
+			if (job->over) {
+				for (uint32_t i = 0; i < n; i++) {
+					uint32_t c = column[i];
 
-				out[i] = job->over ? over(value, out[i]) : value;
+					out[i] = over(blend(from[c], from[c + 1], weights[i]), out[i]);
+				}
+			} else {
+				storeRowScaled<true>(out, from, column, weights, n);
 			}
 		} else if (job->over) {
 			for (int32_t x = cx0; x < cx1; x++) {
 				to[x] = over(from[fColumn[x]], to[x]);
 			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
-			}
+			storeRowScaled<false>(to + cx0, from, fColumn + cx0, NULL, (uint32_t) (cx1 - cx0));
 		}
 	}
 	if (!timely || !scanInTime(y0 > 0 ? y0 : 0, job->target)) {
@@ -1088,7 +1270,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
  * ahead of the readout that comes down after them: the top of the frame is done almost at once and
  * the frame needs to be begun only a little before its readout. Without, each share is one block.
  */
-#define SCAN_STRIPE     16
+#define SCAN_STRIPE     64
 
 void
 IOMobileFramebuffer::drawShare(const RowJob * job, unsigned share, uint32_t * blendRow)
@@ -1170,7 +1352,7 @@ IOMobileFramebuffer::scanCalibrate(void)
 	bool counting = false;
 
 	if (!hakios_display_scan_start()) {
-		printf("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
+		IOLog("MiniIOMobileFramebuffer: panel scan: no readout counters on this board: frames written at once\n");
 		return;
 	}
 	gPanel.lines = fPanelHeight;
@@ -1193,7 +1375,7 @@ IOMobileFramebuffer::scanCalibrate(void)
 		IODelay(40);
 	}
 	if (start == 0) {
-		printf("MiniIOMobileFramebuffer: panel scan: no readout seen in 100 ms: frames written at once\n");
+		IOLog("MiniIOMobileFramebuffer: panel scan: no readout seen in 100 ms: frames written at once\n");
 		return;
 	}
 	/* the beginning of a later readout, for the period */
@@ -1210,7 +1392,7 @@ IOMobileFramebuffer::scanCalibrate(void)
 			/* (a command-mode panel's readout takes half a refresh or so; a video panel's is the refresh but its blanking) */
 			if (ns < NSEC_PER_SEC / 130 || ns > NSEC_PER_SEC / 45 ||
 			    gPanel.line_ticks * fPanelHeight >= (hakios_display_scan_video() ? period : period * 9 / 10)) {
-				printf("MiniIOMobileFramebuffer: panel scan: implausible (%llu us a refresh, %llu us a readout): "
+				IOLog("MiniIOMobileFramebuffer: panel scan: implausible (%llu us a refresh, %llu us a readout): "
 				    "frames written at once\n", ns / 1000, micros(gPanel.line_ticks * fPanelHeight));
 				return;
 			}
@@ -1218,14 +1400,14 @@ IOMobileFramebuffer::scanCalibrate(void)
 			gPanel.start = gPanel.ref_start = later;
 			gPanel.frame = gPanel.ref_frame = frame;
 			gPanel.ok = true;
-			printf("MiniIOMobileFramebuffer: panel scan: a refresh every %llu us, read out in %llu us (%llu ns a line): "
+			IOLog("MiniIOMobileFramebuffer: panel scan: a refresh every %llu us, read out in %llu us (%llu ns a line): "
 			    "frames go to the panel between its readouts, the window server's refresh is the panel's\n", ns / 1000,
 			    micros(gPanel.line_ticks * fPanelHeight), micros(gPanel.line_ticks * 1000));
 			return;
 		}
 		IODelay(40);
 	}
-	printf("MiniIOMobileFramebuffer: panel scan: no second readout in 100 ms: frames written at once\n");
+	IOLog("MiniIOMobileFramebuffer: panel scan: no second readout in 100 ms: frames written at once\n");
 }
 /*
  * (backend soft) The light has changed: the frame in memory shown again, darkened as it now is, at
@@ -1260,6 +1442,13 @@ void
 IOMobileFramebuffer::copyBackBuffer(void)
 {
 	if (fBackBuffer == NULL || !fGraphics) {
+		return;
+	}
+	if (fFlip) {
+		if (hakios_display_flip(0x40000000ULL + (uint64_t) fFlipIndex * 0x01400000ULL)) {
+			fFlipIndex ^= 1;
+			fBackBuffer = fFlipBuf[fFlipIndex];
+		}
 		return;
 	}
 	if (fThreads <= 1 || fHelpersStarted + 1 < fThreads) {
@@ -1493,14 +1682,20 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fBlendRowSize = 0;
 		}
 	}
-	filter = filter && fBlendRow != NULL;
+	filter = filter && sw >= 2 && fBlendRow != NULL;
 	/* which pixel of a source row each pixel of a panel row takes: worked out once, not 2.6 million times */
 	for (int32_t x = cx0; x < cx1; x++) {
 		if (filter) {
 			int64_t at = sample_at(x - px0, sw, px1 - px0);
+			uint32_t col = (uint32_t) (at >> 8);
+			uint16_t wt = (uint16_t) (at & 255);
 
-			fColumn[x] = (uint32_t) (at >> 8);              /* (in the blended row: from sx on) */
-			fColumnWeight[x] = (uint16_t) (fColumn[x] + 1 < (uint32_t) sw ? at & 255 : 0);
+			if (col + 1 >= (uint32_t) sw) {
+				col = (uint32_t) sw - 2;
+				wt = 256;
+			}
+			fColumn[x] = col;               /* (in the blended row: from sx on; col + 1 < sw) */
+			fColumnWeight[x] = wt;
 		} else {
 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
 		}
@@ -1646,7 +1841,7 @@ IOMobileFramebuffer::presenter(void)
 			bindDrawer(0, "the presenter");
 		}
 		show(swap, surfaces);
-		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 			if (surfaces[layer] != NULL) {
 				MiniIOSurfaceDrop(surfaces[layer]);
 			}
@@ -1757,7 +1952,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 */
 	fScanTarget = 0;
 	fScanLate = 0;
-	if (gPanel.ok && fGraphics) {
+	if (gPanel.ok && fGraphics && !fFlip) {
 		scanObserve();
 		if (gPanel.ok) {
 			uint64_t target = scanNextStart(began + fScanLead);
@@ -1808,7 +2003,112 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		OSDecrementAtomic((volatile SInt32 *) &s->shownReading);
 	}
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+	/*
+	 * Zero-copy DPU hardware scale+flip fast path for single full-screen BGRA layer:
+	 * map the MiniIOSurface pages directly into apps_smmu CB4 (slot 2 or 3) and flip
+	 * VIG0+VIG1 with QSEED3 scaling (828x1792 -> 1440x3200), skipping drawLayer & memcpy.
+	 */
+	bool zeroCopyDone = false;
+	if (fFlip && gGPUBlit != 0 && !fOver && (set & 1) && surfaces[0] != NULL && surfaces[1] == NULL && surfaces[2] == NULL && surfaces[3] == NULL) {
+		MiniIOSurface * s0 = surfaces[0];
+		int32_t src0[4], dst0[4];
+		memcpy(src0, swap + SWAP_SOURCE(0), sizeof(src0));
+		memcpy(dst0, swap + SWAP_DEST(0), sizeof(dst0));
+		if (s0->info.bytesPerElement == 4 && s0->info.planeCount == 0 &&
+		    s0->info.width == fWidth && s0->info.height == fHeight &&
+		    src0[0] == 0 && src0[1] == 0 && src0[2] == (int32_t) fWidth && src0[3] == (int32_t) fHeight &&
+		    dst0[0] == 0 && dst0[1] == 0 && dst0[2] == (int32_t) fWidth && dst0[3] == (int32_t) fHeight &&
+		    s0->memory != NULL && s0->kbase != NULL && s0->kpixels == s0->kbase + PAGE_SIZE && (s0->info.offset & 0xfff) == 0 &&
+		    s0->holds((uint64_t) (s0->info.height - 1) * s0->info.bytesPerRow, (uint64_t) s0->info.width * 4)) {
+			if (s0->kbase != NULL) {
+				const uint8_t * px = s0->pixels();
+				vm_size_t surfBytes = (vm_size_t) s0->info.height * s0->info.bytesPerRow;
+				for (uintptr_t line = (uintptr_t) px & ~(uintptr_t) 63; line < (uintptr_t) px + surfBytes; line += 64) {
+					__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+				}
+				__asm__ volatile ("dsb sy" ::: "memory");
+			}
+			if (hakios_gpu_scale_blit(s0->memory, (uint32_t) PAGE_SIZE + s0->info.offset, s0->info.width, s0->info.height,
+			    s0->info.bytesPerRow, fFlipDesc[0], fFlipDesc[1], fFlipIndex,
+			    fPanelWidth, fPanelHeight, fRowBytes, gFilter != 0)) {
+				if (!fGraphics) {
+					fGraphics = true;
+					PE_initialize_console(NULL, kPEGraphicsMode);
+					PE_initialize_console(NULL, kPEReleaseScreen);
+				}
+				if (hakios_display_flip(0x40000000ULL + (uint64_t) fFlipIndex * 0x01400000ULL)) {
+					layers = 1;
+					for (unsigned i = 0; i < 8; i++) {
+						if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == s0->sid) {
+							fStatSurfaces[i] = s0->sid;
+							break;
+						}
+					}
+					fFlipIndex ^= 1;
+					fBackBuffer = fFlipBuf[fFlipIndex];
+					recorded = s0;
+					zeroCopyDone = true;
+				}
+			}
+		}
+	}
+	if (fFlip && !zeroCopyDone && gFlipZeroCopy != 0 && !fOver && (set & 1) && surfaces[0] != NULL && surfaces[1] == NULL && surfaces[2] == NULL && surfaces[3] == NULL) {
+		MiniIOSurface * s0 = surfaces[0];
+		int32_t src0[4], dst0[4];
+		memcpy(src0, swap + SWAP_SOURCE(0), sizeof(src0));
+		memcpy(dst0, swap + SWAP_DEST(0), sizeof(dst0));
+		if (s0->info.bytesPerElement == 4 && s0->info.planeCount == 0 &&
+		    s0->info.width == fWidth && s0->info.height == fHeight &&
+		    src0[0] == 0 && src0[1] == 0 && src0[2] == (int32_t) fWidth && src0[3] == (int32_t) fHeight &&
+		    dst0[0] == 0 && dst0[1] == 0 && dst0[2] == (int32_t) fWidth && dst0[3] == (int32_t) fHeight &&
+		    s0->memory != NULL && s0->kbase != NULL && (s0->info.offset & 0xfff) == 0 &&
+		    s0->holds((uint64_t) (s0->info.height - 1) * s0->info.bytesPerRow, (uint64_t) s0->info.width * 4)) {
+			vm_size_t surfBytes = (vm_size_t) s0->info.height * s0->info.bytesPerRow;
+			uint32_t pageCount = (uint32_t) ((surfBytes + 4095) >> 12);
+			if (pageCount > 0 && pageCount <= 2048) {
+				static uint64_t zcPages[2048];
+				bool mapped = true;
+				for (uint32_t p = 0; p < pageCount; p++) {
+					addr64_t segLen = 0;
+					addr64_t pa = s0->memory->getPhysicalSegment((IOByteCount) s0->info.offset + ((IOByteCount) p << 12),
+					    &segLen, kIOMemoryMapperNone);
+					if (pa == 0 || segLen < 4096) {
+						mapped = false;
+						break;
+					}
+					zcPages[p] = pa;
+				}
+				if (mapped) {
+					if (!fGraphics) {
+						fGraphics = true;
+						PE_initialize_console(NULL, kPEGraphicsMode);
+						PE_initialize_console(NULL, kPEReleaseScreen);
+					}
+					const uint8_t * px = s0->pixels();
+					for (uintptr_t line = (uintptr_t) px & ~(uintptr_t) 63; line < (uintptr_t) px + surfBytes; line += 64) {
+						__asm__ volatile ("dc cvac, %0" : : "r" (line) : "memory");
+					}
+					unsigned zcSlot = 2 + fFlipIndex;
+					uint64_t zcIova = zcSlot == 2 ? 0x42800000ULL : 0x43000000ULL;
+					if (hakios_display_map_pages(zcSlot, zcPages, pageCount) &&
+					    hakios_display_flip_scaled(zcIova, s0->info.width, s0->info.height, s0->info.bytesPerRow)) {
+						layers = 1;
+						for (unsigned i = 0; i < 8; i++) {
+							if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == s0->sid) {
+								fStatSurfaces[i] = s0->sid;
+								break;
+							}
+						}
+						fFlipIndex ^= 1;
+						fBackBuffer = fFlipBuf[fFlipIndex];
+						recorded = s0;
+						zeroCopyDone = true;
+					}
+				}
+			}
+		}
+	}
+	for (unsigned layer = 0; !zeroCopyDone && layer < SWAP_LAYERS; layer++) {
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
 		MiniIOSurface * s;
@@ -1898,7 +2198,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	composed = mach_absolute_time();
-	copyBackBuffer();
+	if (!zeroCopyDone) {
+		copyBackBuffer();
+	}
 	if (fScanTarget != 0) {
 		uint64_t up = usToAbs(500), down = usToAbs(100), floor = usToAbs(1000), ceiling = usToAbs(8000);
 
@@ -1961,6 +2263,11 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    fStatHeld, fStatLost, fStatSwapsLate);
 		IOLog("MiniIOMobileFramebuffer: %u swaps came before the GPU work of their surface, %u of them shown without it\n",
 		    fStatStale, fStatStaleShown);
+		if (fStatScanFrames != 0) {
+			IOLog("MiniIOMobileFramebuffer: panel scan: %u/%u frames late, lead %llu us\n",
+			    fStatScanLate, fStatScanFrames, micros(fScanLead));
+			fStatScanLate = fStatScanFrames = 0;
+		}
 		if (surfaces[0] != NULL) {
 			IOLog("MiniIOMobileFramebuffer: the last swap's surface %u: its last GPU submission %u (0: none ever named it)\n",
 			    surfaces[0]->sid, surfaces[0]->drawn);

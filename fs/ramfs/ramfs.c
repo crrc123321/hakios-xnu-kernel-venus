@@ -285,14 +285,17 @@ ramfs_page_alloc(bool wait)
 	vm_offset_t addr = 0;
 	kma_flags_t flags = KMA_KOBJECT | KMA_ZERO | (wait ? KMA_NONE : KMA_NOPAGEWAIT);
 	kern_return_t kr = KERN_NO_SPACE;
-	static _Atomic uint32_t private, refusals;
+	static _Atomic uint32_t ranges_said, private, refusals;
 
-	if (os_atomic_load(&ramfs_shared_pages, relaxed) < ramfs_shared_cap(2)) {
+	if (os_atomic_inc(&ranges_said, relaxed) == 1) {
+		ramfs_say_ranges();
+	}
+	if (os_atomic_load(&ramfs_shared_pages, relaxed) < ramfs_shared_cap(1)) {
 		kr = kmem_alloc(kernel_map, &addr, PAGE_SIZE, flags | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
 	}
 	if (kr == KERN_NO_SPACE) {
 		if (os_atomic_inc(&private, relaxed) == 1) {
-			printf("ramfs: files have half of the kernel's shared data range: pages go to the private "
+			printf("ramfs: files have a quarter of the kernel's shared data range: pages go to the private "
 			    "data range\n");
 			ramfs_say_ranges();
 		}
@@ -1833,12 +1836,26 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 	upl_size_t valid = 0;
 	vm_offset_t addr;
 
-	if (upl == NULL || node->rn_type != VREG || ap->a_f_offset < 0 || (off & PAGE_MASK) != 0 ||
-	    ubc_upl_map(upl, &addr) != KERN_SUCCESS) {
+	if (upl == NULL || node->rn_type != VREG || ap->a_f_offset < 0 || (off & PAGE_MASK) != 0) {
 		if (commit && upl != NULL) {
 			ubc_upl_abort_range(upl, ap->a_pl_offset, size, UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
 		}
 		return EINVAL;
+	}
+	{
+		kern_return_t kr = ubc_upl_map(upl, &addr);
+		if (kr != KERN_SUCCESS) {
+			static _Atomic uint32_t upl_fails;
+			uint32_t n = os_atomic_inc(&upl_fails, relaxed);
+			if ((n & (n - 1)) == 0) {
+				printf("ramfs: pagein ubc_upl_map failed (%u total): kr %d, size %u\n",
+				    n, kr, (unsigned)size);
+			}
+			if (commit) {
+				ubc_upl_abort_range(upl, ap->a_pl_offset, size, UPL_ABORT_ERROR | UPL_ABORT_FREE_ON_EMPTY);
+			}
+			return ENOMEM;
+		}
 	}
 	addr += ap->a_pl_offset;
 
