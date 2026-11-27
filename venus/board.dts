@@ -1,0 +1,148 @@
+/dts-v1/;
+
+// Xiaomi Mi 11. Started by tools/boards.py new from phone.dts.
+// Every value here is to be checked against the device before it is relied on (Documentation/porting.md).
+/ {
+	name = "venus";                         // what the loader puts in /chosen/darwin-board
+	description = "Xiaomi Mi 11";
+	soc = "sm8350";
+
+	// Nothing yet: a feature is listed once its driver has been seen to work on this board
+	// (Documentation/porting.md goes through them in the order to try).
+	features = "cpufreq-epss", "ddr-rpmh", "battery-uefi", "buttons-pmic", "touch-st-fts", "gpu-a660", "display-scan", "adsp", "speaker-cs35l41", "bluetooth-wcn-uart";
+
+	// The panel: qcom,mdss_dsi_k2b_38_08_0a_dsc_cmd ("xiaomi 38 08 0a cmd mode dsc dsi panel")
+	backlight {
+		type = "dcs";
+		panel-mode = "command";
+		min = <4>;
+		max = <2047>;
+		bytes = <2>;
+		byte-order = "msb-first";
+	};
+
+	// The keys on the PMICs, for the feature "buttons-pmic": SPMI slave << 8 | the high byte of the
+	// peripheral's registers.
+	buttons {
+		pon = <0x013>;
+		pon-name = "the PMK8350's power-on block";
+		volume-up = <0x18d>;
+		volume-up-name = "GPIO6 of the PM8350";
+	};
+
+	// The PMIC's real-time clock, read once at boot (rtc=0 leaves it alone): SPMI slave << 8 | the high byte
+	// of its RTC_RW block's registers.
+	rtc {
+		peripheral = <0x061>;
+		name = "the PMK8350's RTC";
+	};
+
+	// The flashlight's part on the PMIC, for the feature "torch-pm8350c": the flash LED module and that
+	// PMIC's temperature alarm, each as SPMI slave << 8 | the high byte of its registers.
+	torch {
+		flash = <0x2ee>;
+		alarm = <0x20a>;
+	};
+
+	// The audio DSP, for the feature "adsp" (battery manager over PMIC GLINK).
+	adsp {
+		firmware = "fw";
+		memory = <0x86100000>;
+		memory-size = <0x03900000>;
+		charge-counter-divisor = <100>;
+	};
+
+	// Adreno 660 GPU (SM8350 / venus)
+	gpu {
+		model = "Adreno 660";
+		chip-id = <0x06060001>;
+		firmware = "fw";
+		gmem-kb = <1024>;
+		primitive-fifo = <0x00300000>;
+		hang-cycles = <0x3ffff>;
+		uche-cmdq-config = <0x66906>;
+		speed-fuse = <0x17b>;
+		gaming-fuse = <0x17b>;
+		highest-bank-bit = <16>;
+		gcc-debug-gpucc = <0x146>;
+		zap-memory = <0x8e71a000>;
+		speeds-khz = <315000 443000 540000 676000 840000>;
+		speed-levels = <64 128 192 256 416>;
+		default-speed = <5>;
+	};
+
+	// The microphones' codec, for the feature "mic-wcd938x": its reset pin is from the tree.
+	mic {
+		codec-reset = <88>;
+	};
+
+	// STMicroelectronics FTS (FTM5) touch controller on QUPv3 SE11 (spi@a8c000)
+	touch {
+		serial-engine = <0x00a8c000>;
+		clocks = <0x18004 0x18008 0x1839c>;
+		vote-register = <0x52008>;
+		votes = <18 19 20 21 25>;
+		bus-pins = <48 49 50 51>;
+		interrupt = <23>;
+		reset = <22>;
+		io-supply = "ldoc2";
+		analog-enable = <132>;
+		coordinates = <1440 3200>;
+	};
+
+	screen {
+		statusbar-leading-shift = <24>;
+	};
+
+	wifi {
+		radio-model = <1>;
+		board-data = "bdwlan.elf";
+		regdb = "regdb.bin";
+	};
+
+	bluetooth {
+		serial-engine = <0x00890000>;
+		wrapper = <0x008c0000>;
+		clocks = <0x1e004 0x1e008 0x1e4cc>;
+		clock-source = <0x1e4d0>;
+		vote-register = <0x52010>;
+		votes = <3 0 2 1 8>;
+		uart-pins = <68 69 70 71>;
+		uart-function = <1>;
+		enable-gpio = <65>;
+		sw-ctrl = <153>;
+		supplies = "smpb11", "ldoe7", "smpc1", "smpb12";
+		supply-mv = <1012 2800 1900 1350>;
+		firmware = "fw";
+		rampatch = "hpbtfw21.tlv";
+		nvm = "hpnv21.bin";
+	};
+
+	loader {
+		fb-base = <0xE2A00000>;
+		log-other-cpu;
+		uefi-charger;
+	};
+
+	// Example GPT partition bounds for UFS root_apfs=ufs_darwin / var_store=1; update unique-guid
+	// and LBA offsets to match your device's `darwin` partition before enabling ufs_write=1.
+	storage {
+		type-guid = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+		unique-guid = "D87DE02D-ABB6-4838-ABB8-15D193025F7A";
+		first-lba = <36339712>;
+		last-lba = <61659130>;
+		write-first = <2042368>;
+	};
+
+	uefi {
+		fd-base = <0x9FD00000>;
+		fd-size = <0x00200000>;
+		header-version = <1>;
+	};
+
+	boot {
+		fastboot-product = "venus";
+		cpus = <8>;
+		bootargs = "gpu=1", "metal=1", "gpu_recover=1", "adreno_speed=5", "metal_all=1", "fb_hz=120", "wifi=1", "adsp=1", "sound=4", "cam=0", "haptic=0", "sensors=0", "cpufreq=1", "ddr=2", "thermal=0", "battery=1", "touchscreen=1", "touch_poll_us=4000", "buttons=1", "launchd_unsecure_cache=1", "backlight=2", "bt=2", "bt_fw=1", "bootcpu=7", "root_apfs=ufs_darwin", "ufs=2", "ufs_native=1", "ufs_write=1", "var_store=1", "var_store_keychain=1";
+	};
+};
